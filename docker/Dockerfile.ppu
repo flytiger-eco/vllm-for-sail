@@ -22,7 +22,7 @@ ARG VLLM_SAIL_WHEEL_SHA256=1670cfa8a55312a8ab263b9997179be954531dc03e360c7ca678f
 ARG DEEP_SELECT_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/cuda/deep_select/1.0.0/1.0.0+27524c1.ppu2.2.1/deep_select-1.0.0+27524c1.ppu2.2.1-cp312-cp312-linux_x86_64.whl
 ARG DEEP_SELECT_WHEEL_SHA256=e08e1686d6295cd8ab7ac3fb6dcd0811b820c91716f49ca339d590c57811938a
 ARG MSA_WHEEL_URL=https://download.t-head.cn/artifactory/github_generic/nightly/t-head/MSA-for-sail/main+6e70a59.ppu2.2.1/msa_for_sail-0.1.1.dev4+6e70a59.hggcrt3.ubuntu2404.sdk2.2.1-py3-none-any.whl
-ARG MSA_WHEEL_SHA256=9694dc8f502548bcc3d5ec08b77d20caf8eb0a3fc29b2919ae6d2ceede759638
+ARG MSA_WHEEL_SHA256=8f3ab79cf2246b4806003dc87115237b56fa1f3baa84cc3a4ba9a63b67a9c0c9
 # Keep SDK-specific local versions; never substitute upstream CUDA packages.
 ARG PPU_PACKAGES="\
     acext==1.1.0+v0.2.0.ppu2.2.0 \
