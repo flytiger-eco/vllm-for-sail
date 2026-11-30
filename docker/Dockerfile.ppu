@@ -32,7 +32,7 @@ ARG PPU_PACKAGES="\
     flash_attn==2.8.2+v1.0.0.ppu2.2.1 \
     flash_attn_3==3.0.0+v1.0.0.ppu2.2.1 \
     flash_mla==2.1.0+v1.1.0.ppu2.2.1 \
-    flashinfer-python==0.6.17+v0.1.0.ppu2.2.0 \
+    https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-11-27-1254/flashinfer_python-0.7.1-1cudafy0b6448247987-py3-none-any.whl \
     mooncake==0.3.12.post1+v0.1.0.ppu2.2.0 \
     msa_for_sail==0.1.1+v0.1.0.ppu2.2.0 \
     pla==1.1.0+v0.1.0.ppu2.2.0 \
