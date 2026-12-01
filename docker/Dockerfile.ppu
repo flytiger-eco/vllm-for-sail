@@ -21,6 +21,11 @@ ARG VLLM_SAIL_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-1
 ARG VLLM_SAIL_WHEEL_SHA256=1670cfa8a55312a8ab263b9997179be954531dc03e360c7ca678f475707ed6f0
 ARG DEEP_SELECT_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/cuda/deep_select/1.0.0/1.0.0+27524c1.ppu2.2.1/deep_select-1.0.0+27524c1.ppu2.2.1-cp312-cp312-linux_x86_64.whl
 ARG DEEP_SELECT_WHEEL_SHA256=e08e1686d6295cd8ab7ac3fb6dcd0811b820c91716f49ca339d590c57811938a
+# MSA 0.1.1+v0.1.1 (tag commit c608850) from a dated pypi_tmp batch, which is
+# immutable unlike the daily nightly directory. Content matches release run
+# 46593965672; switch back to an index pin once the release is published.
+ARG MSA_WHEEL_URL=https://download.t-head.cn/artifactory/pypi_tmp/2026-12-01-1644/msa_for_sail-0.1.1+v0.1.1.ppu2.2.0-py3-none-any.whl
+ARG MSA_WHEEL_SHA256=d3818ada100d53adabc211b280d51b6c989b69d49d92da1a099f2ed8dc719437
 # Keep SDK-specific local versions; never substitute upstream CUDA packages.
 ARG PPU_PACKAGES="\
     acext==1.1.0+v0.2.0.ppu2.2.0 \
@@ -34,7 +39,6 @@ ARG PPU_PACKAGES="\
     flash_mla==2.1.0+v1.1.0.ppu2.2.1 \
     flashinfer-python==0.6.17+v0.1.0.ppu2.2.0 \
     mooncake==0.3.12.post1+v0.1.0.ppu2.2.0 \
-    msa_for_sail==0.1.1+v0.1.0.ppu2.2.0 \
     pla==1.1.0+v0.1.0.ppu2.2.0 \
     sailify==1.0.0+ppu2.2.1 \
     tilelang==0.1.12+v0.1.0.ppu2.2.1 \
@@ -162,6 +166,8 @@ ARG MAX_JOBS
 ARG PPU_PACKAGES
 ARG DEEP_SELECT_WHEEL_URL
 ARG DEEP_SELECT_WHEEL_SHA256
+ARG MSA_WHEEL_URL
+ARG MSA_WHEEL_SHA256
 
 # Disable pip cache: wrapper sdists rename downloaded wheels and can hit EXDEV
 # across cache mounts. Build each dependency separately to identify failures.
@@ -180,6 +186,12 @@ RUN deep_select_file="$(basename "${DEEP_SELECT_WHEEL_URL}")" \
     && curl --fail --location --retry 3 --connect-timeout 30 \
         -o "/wheels/${deep_select_file}" "${DEEP_SELECT_WHEEL_URL}" \
     && echo "${DEEP_SELECT_WHEEL_SHA256}  /wheels/${deep_select_file}" | sha256sum -c -
+
+RUN msa_file="$(basename "${MSA_WHEEL_URL}")" \
+    && echo "==> Fetching ${MSA_WHEEL_URL}" \
+    && curl --fail --location --retry 3 --connect-timeout 30 \
+        -o "/wheels/${msa_file}" "${MSA_WHEEL_URL}" \
+    && echo "${MSA_WHEEL_SHA256}  /wheels/${msa_file}" | sha256sum -c -
 
 # Normalize wrapper wheel filenames using their actual distribution metadata.
 RUN .venv/bin/python - <<'PY'
