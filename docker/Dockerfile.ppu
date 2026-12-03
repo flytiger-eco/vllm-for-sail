@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 # Build from this Dockerfile-only branch; no local vLLM sources are required.
 # docker build --platform linux/amd64 -f docker/Dockerfile.ppu -t vllm:ppu .
+# docker build --platform linux/amd64 -f docker/Dockerfile.ppu --build-arg VLLM_INSTALL_MODE=source -t vllm:ppu-source .
 # docker build --platform linux/amd64 -f docker/Dockerfile.ppu --target framework -t vllm:ppu-dev .
 # The v0.34.0 nightly line uses the empty vLLM + native vllm-sail dev pair from
 # cudafy-for-sail "vLLM SAIL nightly wheels" run 45975694751 (source 3260a3b,
@@ -14,6 +15,9 @@ ARG MAX_JOBS=16
 ARG CPU_TEST_PYTHON_VERSION=3.12
 ARG FFMPEG_VERSION=7.1.3
 ARG FFMPEG_SHA256=e0b04c4b43d7e6d67cb6710334fb513adf13ac860532f30e1d0ac4c231f232fb
+ARG VLLM_INSTALL_MODE=packages
+# The SAIL checkout pins the same upstream vLLM commit as the published pair.
+ARG VLLM_SAIL_BUILD_COMMIT=3260a3b7adfff80378a813000fab3da972c9845b
 # Full wheel URLs and sha256 from the run's wheel-manifest.json.
 ARG VLLM_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-11-27-1757/vllm-0.34.1.dev0+g62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.d20261127.empty-cp312-cp312-linux_x86_64.whl
 ARG VLLM_WHEEL_SHA256=8f4091f32981385df823aea043c1b560be402bc41c2b061a60dc4f24e0134885
@@ -209,25 +213,77 @@ PY
 
 FROM base AS vllm_wheels
 
+ARG PIP_DEFAULT_INDEX
+ARG PPU_BASE_IMAGE
+ARG VLLM_INSTALL_MODE
+# Leave unset to use the source builder's memory-aware job count.
+ARG BUILD_JOBS
+ARG VLLM_SAIL_BUILD_COMMIT
 ARG VLLM_WHEEL_URL
 ARG VLLM_WHEEL_SHA256
 ARG VLLM_SAIL_WHEEL_URL
 ARG VLLM_SAIL_WHEEL_SHA256
 
-# Fetch the nightly pair from the office artifactory pypi_tmp and verify the
-# wheel-manifest checksums. Keep the original basenames so the downstream
-# --no-deps installs see parseable wheel filenames.
-RUN mkdir -p /wheels \
-    && vllm_file="$(basename "${VLLM_WHEEL_URL}")" \
-    && echo "==> Fetching ${VLLM_WHEEL_URL}" \
-    && curl --fail --location --retry 3 --connect-timeout 30 \
-        -o "/wheels/${vllm_file}" "${VLLM_WHEEL_URL}" \
-    && echo "${VLLM_WHEEL_SHA256}  /wheels/${vllm_file}" | sha256sum -c - \
-    && sail_file="$(basename "${VLLM_SAIL_WHEEL_URL}")" \
-    && echo "==> Fetching ${VLLM_SAIL_WHEEL_URL}" \
-    && curl --fail --location --retry 3 --connect-timeout 30 \
-        -o "/wheels/${sail_file}" "${VLLM_SAIL_WHEEL_URL}" \
-    && echo "${VLLM_SAIL_WHEEL_SHA256}  /wheels/${sail_file}" | sha256sum -c -
+RUN <<'BASH'
+set -eo pipefail
+mkdir -p /wheels
+
+case "$VLLM_INSTALL_MODE" in
+    packages)
+        download_wheel() {
+            local distribution="$1" url="$2" checksum="$3" filename
+            filename="$(basename -- "${url%%[?#]*}")"
+            # The wheel publisher URL-encodes the local version separator.
+            filename="${filename//%2[Bb]/+}"
+            if [[ "$filename" != "$distribution"-*.whl ||
+                  ! "$checksum" =~ ^[[:xdigit:]]{64}$ ]]; then
+                printf 'Provide a wheel URL and SHA-256 for %s\n' "$distribution" >&2
+                exit 1
+            fi
+            curl --fail --location --globoff --retry 3 --connect-timeout 30 \
+                -o "/wheels/$filename" -- "$url"
+            printf '%s  /wheels/%s\n' "$checksum" "$filename" | sha256sum -c -
+        }
+        download_wheel vllm "$VLLM_WHEEL_URL" "$VLLM_WHEEL_SHA256"
+        download_wheel vllm_sail "$VLLM_SAIL_WHEEL_URL" "$VLLM_SAIL_WHEEL_SHA256"
+        ;;
+    source)
+        if [[ ! "$VLLM_SAIL_BUILD_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'VLLM_SAIL_BUILD_COMMIT must be a full Git commit SHA\n' >&2
+            exit 1
+        fi
+        source "${PPU_SDK}/envsetup.sh"
+        export PATH="/opt/vllm/.venv/bin:/root/.cargo/bin:$PATH"
+        export PIP_INDEX_URL="$PIP_DEFAULT_INDEX" PIP_EXTRA_INDEX_URL=''
+        # Ignore SDK image GitHub mirror rewrites for source and toolchain fetches.
+        export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+        export RUSTUP_DIST_SERVER=https://static.rust-lang.org
+        export RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
+        export VLLM_REPOSITORY=https://github.com/vllm-project/vllm.git
+        export VLLM_SAIL_BUILD_IMAGE="$PPU_BASE_IMAGE"
+        unset PYTHONPATH VLLM_SAIL_NATIVE_REUSE_ROOT
+
+        git init /build/vllm-sail
+        cd /build/vllm-sail
+        git remote add origin https://github.com/vllm-project/vllm-sail.git
+        git fetch --tags origin "$VLLM_SAIL_BUILD_COMMIT"
+        git checkout --detach FETCH_HEAD
+        test "$(git rev-parse HEAD)" = "$VLLM_SAIL_BUILD_COMMIT"
+        git submodule update --init --recursive
+
+        # The upstream builder compiles empty vLLM with Rust, then the
+        # native SAIL extensions against the same vLLM and SDK Torch.
+        bash scripts/build_wheels.sh --output-dir /build/artifacts
+        python scripts/ci/ppu_wheel_manifest.py verify /build/artifacts/wheels
+        cp /build/artifacts/wheels/vllm/vllm-*.whl \
+            /build/artifacts/wheels/vllm-sail/vllm_sail-*.whl /wheels/
+        ;;
+    *)
+        printf 'VLLM_INSTALL_MODE must be source or packages\n' >&2
+        exit 1
+        ;;
+esac
+BASH
 
 FROM base AS vllm_install
 
@@ -377,11 +433,13 @@ RUN /opt/vllm/.venv/bin/python -m compileall -q -j 4 \
     /opt/vllm/.venv/lib/python3.12/site-packages
 
 ARG VLLM_BUILD_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
-ARG VLLM_SAIL_BUILD_COMMIT=3260a3b7adfff80378a813000fab3da972c9845b
+ARG VLLM_SAIL_BUILD_COMMIT
+ARG VLLM_INSTALL_MODE
 LABEL org.opencontainers.image.source="https://github.com/flytiger-eco/vllm-for-sail" \
       org.opencontainers.image.version="0.34.0" \
       org.opencontainers.image.revision="${VLLM_BUILD_COMMIT}" \
-      ai.vllm.sail.revision="${VLLM_SAIL_BUILD_COMMIT}"
+      ai.vllm.sail.revision="${VLLM_SAIL_BUILD_COMMIT}" \
+      ai.vllm.install-mode="${VLLM_INSTALL_MODE}"
 
 EXPOSE 8000
 WORKDIR /workspace
