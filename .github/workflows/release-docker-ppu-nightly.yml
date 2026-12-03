@@ -18,7 +18,8 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.install_mode }}
+  # Both modes publish the same release tags.
+  group: ${{ github.workflow }}-${{ inputs.push && 'publish-v0.35.0' || inputs.install_mode }}
   cancel-in-progress: false
 
 permissions:
@@ -40,22 +41,16 @@ jobs:
 
       - name: Compute image metadata
         id: meta
-        env:
-          INSTALL_MODE: ${{ inputs.install_mode }}
         run: |
           set -euo pipefail
           owner_lc=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           date_tag=$(date -u +%Y%m%d)
           commit=$(git rev-parse HEAD)
           short_sha="${commit:0:7}"
-          suffix=
-          if [[ "$INSTALL_MODE" == source ]]; then
-            suffix=-source
-          fi
           {
             echo "image=ghcr.io/${owner_lc}/vllm-ppu-nightly"
-            echo "tag=v0.35.0-${date_tag}-cuda13.0.0-sdk2.2.1-${short_sha}${suffix}"
-            echo "rolling=nightly-v0.35.0${suffix}"
+            echo "tag=v0.35.0-${date_tag}-cuda13.0.0-sdk2.2.1-${short_sha}"
+            echo "rolling=nightly-v0.35.0"
             echo "commit=${commit}"
           } >> "$GITHUB_OUTPUT"
 
