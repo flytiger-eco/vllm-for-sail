@@ -21,8 +21,8 @@ ARG VLLM_SAIL_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-1
 ARG VLLM_SAIL_WHEEL_SHA256=db4b83988f11b4af42f494b7a7f985aeab5fee34e798cc0764bfc7ca4e1fa58e
 ARG DEEP_SELECT_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/cuda/deep_select/1.0.0/1.0.0+27524c1.ppu2.2.1/deep_select-1.0.0+27524c1.ppu2.2.1-cp312-cp312-linux_x86_64.whl
 ARG DEEP_SELECT_WHEEL_SHA256=e08e1686d6295cd8ab7ac3fb6dcd0811b820c91716f49ca339d590c57811938a
-ARG FLASHINFER_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-01-1658/flashinfer_python-0.7.4-1cudafy4861dd72ff6a-py3-none-any.whl
-ARG FLASHINFER_WHEEL_SHA256=61e4b2762c8cc2c6b878b3e13be288ab6d880b053f1af101cbd5a25949e0504f
+ARG FLASHINFER_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-03-1238/flashinfer_python-0.7.4-1cudafyd5be9a57684d-py3-none-any.whl
+ARG FLASHINFER_WHEEL_SHA256=dbfc4e81af7b62179742a370bb07ad8fed77e8b906cf0504bc0e2ab6b01f8e99
 # Keep SDK-specific local versions; never substitute upstream CUDA packages.
 ARG PPU_PACKAGES="\
     acext==1.1.0+v0.2.0.ppu2.2.0 \
