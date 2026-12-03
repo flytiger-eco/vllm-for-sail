@@ -48,10 +48,14 @@ jobs:
           date_tag=$(date -u +%Y%m%d)
           commit=$(git rev-parse HEAD)
           short_sha="${commit:0:7}"
+          suffix=
+          if [[ "$INSTALL_MODE" == source ]]; then
+            suffix=-source
+          fi
           {
             echo "image=ghcr.io/${owner_lc}/vllm-ppu-nightly"
-            echo "tag=v0.35.0-${date_tag}-cuda13.0.0-sdk2.2.1-${short_sha}-${INSTALL_MODE}"
-            echo "rolling=nightly-v0.35.0-${INSTALL_MODE}"
+            echo "tag=v0.35.0-${date_tag}-cuda13.0.0-sdk2.2.1-${short_sha}${suffix}"
+            echo "rolling=nightly-v0.35.0${suffix}"
             echo "commit=${commit}"
           } >> "$GITHUB_OUTPUT"
 
