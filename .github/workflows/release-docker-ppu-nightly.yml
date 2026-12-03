@@ -1,20 +1,24 @@
-name: Release Docker Images Nightly (PPU)
+name: Build Docker Image (PPU v0.35)
 
-# The schedule takes effect on the default branch main; builds use v0.28.0.
 on:
   workflow_dispatch:
     inputs:
+      install_mode:
+        description: 'Use the published wheel pair or build both wheels from source in Docker'
+        required: true
+        type: choice
+        options:
+          - packages
+          - source
+        default: packages
       push:
-        description: 'Push images to GitHub Packages (ghcr.io); disable for a build-only run'
+        description: 'Publish the image to GitHub Packages (ghcr.io)'
         required: false
         type: boolean
-        default: true
-  schedule:
-    # Every day at 00:00 Beijing Time (16:00 UTC).
-    - cron: '0 16 * * *'
+        default: false
 
 concurrency:
-  group: ${{ github.workflow }}-v0.28.0
+  group: ${{ github.workflow }}-${{ inputs.install_mode }}
   cancel-in-progress: false
 
 permissions:
@@ -23,15 +27,12 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 300
     steps:
-      - name: Checkout v0.28.0
+      - name: Check out the selected build revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          # Use the full branch ref to avoid ambiguity with a tag of the same name.
-          ref: refs/heads/v0.28.0
-          submodules: recursive
           persist-credentials: false
 
       - name: Set up Docker Buildx
@@ -39,52 +40,58 @@ jobs:
 
       - name: Compute image metadata
         id: meta
+        env:
+          INSTALL_MODE: ${{ inputs.install_mode }}
         run: |
           set -euo pipefail
           owner_lc=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           date_tag=$(date -u +%Y%m%d)
-          # Record the checked-out commit, not GITHUB_SHA from the triggering branch.
           commit=$(git rev-parse HEAD)
           short_sha="${commit:0:7}"
           {
             echo "image=ghcr.io/${owner_lc}/vllm-ppu-nightly"
-            echo "tag=v0.28.0-${date_tag}-cuda13.0.0-sdk2.2.0-${short_sha}"
-            echo "rolling=nightly"
+            echo "tag=v0.35.0-${date_tag}-cuda13.0.0-sdk2.2.1-${short_sha}-${INSTALL_MODE}"
+            echo "rolling=nightly-v0.35.0-${INSTALL_MODE}"
             echo "commit=${commit}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Packages
-        if: github.event_name != 'workflow_dispatch' || inputs.push
+        if: inputs.push
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push image
+      - name: Build image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/Dockerfile.ppu
           platforms: linux/amd64
-          push: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+          push: ${{ inputs.push }}
           provenance: false
           tags: |
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.rolling }}
           build-args: |
+            VLLM_INSTALL_MODE=${{ inputs.install_mode }}
             VLLM_BUILD_COMMIT=${{ steps.meta.outputs.commit }}
 
-      - name: Write image address to job summary
+      - name: Summarize the build
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
           TAG: ${{ steps.meta.outputs.tag }}
           ROLLING: ${{ steps.meta.outputs.rolling }}
           COMMIT: ${{ steps.meta.outputs.commit }}
-          PUSH: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+          INSTALL_MODE: ${{ inputs.install_mode }}
+          PUSH: ${{ inputs.push }}
         run: |
           {
-            printf 'PPU image: `%s:%s` (rolling tag `%s:%s`)\n' \
-              "$IMAGE" "$TAG" "$IMAGE" "$ROLLING"
-            printf 'Build branch: `v0.28.0`; commit: `%s`; push: `%s`\n' "$COMMIT" "$PUSH"
+            printf -- '- Wheel mode: %s\n- Build revision: %s\n' "$INSTALL_MODE" "$COMMIT"
+            if [[ "$PUSH" == true ]]; then
+              printf -- '- Published %s:%s and %s:%s\n' "$IMAGE" "$TAG" "$IMAGE" "$ROLLING"
+            else
+              printf -- '- Build-only run for %s:%s\n' "$IMAGE" "$TAG"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
