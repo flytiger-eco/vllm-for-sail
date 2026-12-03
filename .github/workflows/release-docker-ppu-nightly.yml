@@ -22,7 +22,7 @@ on:
     - cron: '0 16 * * *'
 
 concurrency:
-  group: ${{ github.workflow }}-v0.34.0
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && format('{0}-{1}', github.ref, inputs.install_mode || 'packages') || 'v0.34.0' }}
   cancel-in-progress: false
 
 permissions:
@@ -62,9 +62,10 @@ jobs:
           fi
           image="ghcr.io/${owner_lc}/vllm-ppu-nightly"
           tags="${image}:v0.34.0-${date_tag}-cuda13.0.0-sdk2.2.1-${short_sha}${suffix}"
-          # Keep rolling tags scoped to the release branch and scheduled builds.
-          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/heads/releases/latest ]]; then
-            tags+=$'\n'"${image}:nightly-v0.34.0${suffix}"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            tags+=$'\n'"${image}:nightly-v0.34.0"
+          elif [[ "$GITHUB_REF" == refs/heads/releases/latest ]]; then
+            tags+=$'\n'"${image}:nightly-latest${suffix}"
           fi
           {
             printf 'commit=%s\n' "$commit"
