@@ -2,6 +2,11 @@ name: Release Docker Images Nightly (PPU)
 
 # Scheduled runs build v0.34.0; manual runs build their selected branch or tag.
 on:
+  push:
+    branches:
+      - releases/0.34.0
+    paths:
+      - docker/Dockerfile.ppu
   workflow_dispatch:
     inputs:
       push:
@@ -29,7 +34,7 @@ jobs:
       - name: Checkout build ref
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || 'refs/heads/releases/0.34.0' }}
+          ref: ${{ github.event_name == 'push' && github.sha || (github.event_name == 'workflow_dispatch' && github.ref || 'refs/heads/releases/0.34.0') }}
           submodules: recursive
           persist-credentials: false
 
