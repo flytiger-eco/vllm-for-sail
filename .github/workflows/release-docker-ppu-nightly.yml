@@ -1,6 +1,6 @@
 name: Release Docker Images Nightly (PPU)
 
-# The schedule takes effect on the default branch main; builds use v0.28.0.
+# 定时触发在默认分支生效，分别构建两个 release 分支。
 on:
   workflow_dispatch:
     inputs:
@@ -13,24 +13,34 @@ on:
     # Every day at 00:00 Beijing Time (16:00 UTC).
     - cron: '0 16 * * *'
 
-concurrency:
-  group: ${{ github.workflow }}-v0.28.0
-  cancel-in-progress: false
-
 permissions:
   contents: read
   packages: write
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    name: Build ${{ matrix.branch }}
+    runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - branch: releases/latest
+            tag_prefix: latest
+            rolling: nightly
+          - branch: releases/0.34.0
+            tag_prefix: v0.34.0
+            rolling: nightly-0.34.0
+    concurrency:
+      group: ${{ github.workflow }}-${{ matrix.branch }}
+      cancel-in-progress: false
     steps:
-      - name: Checkout v0.28.0
+      - name: Checkout ${{ matrix.branch }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           # Use the full branch ref to avoid ambiguity with a tag of the same name.
-          ref: refs/heads/v0.28.0
+          ref: refs/heads/${{ matrix.branch }}
           submodules: recursive
           persist-credentials: false
 
@@ -39,6 +49,9 @@ jobs:
 
       - name: Compute image metadata
         id: meta
+        env:
+          TAG_PREFIX: ${{ matrix.tag_prefix }}
+          ROLLING_TAG: ${{ matrix.rolling }}
         run: |
           set -euo pipefail
           owner_lc=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
@@ -48,8 +61,8 @@ jobs:
           short_sha="${commit:0:7}"
           {
             echo "image=ghcr.io/${owner_lc}/vllm-ppu-nightly"
-            echo "tag=v0.28.0-${date_tag}-cuda13.0.0-sdk2.2.0-${short_sha}"
-            echo "rolling=nightly"
+            echo "tag=${TAG_PREFIX}-${date_tag}-cuda13.0.0-sdk2.2.1-${short_sha}"
+            echo "rolling=${ROLLING_TAG}"
             echo "commit=${commit}"
           } >> "$GITHUB_OUTPUT"
 
@@ -81,10 +94,11 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           ROLLING: ${{ steps.meta.outputs.rolling }}
           COMMIT: ${{ steps.meta.outputs.commit }}
+          BRANCH: ${{ matrix.branch }}
           PUSH: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
         run: |
           {
             printf 'PPU image: `%s:%s` (rolling tag `%s:%s`)\n' \
               "$IMAGE" "$TAG" "$IMAGE" "$ROLLING"
-            printf 'Build branch: `v0.28.0`; commit: `%s`; push: `%s`\n' "$COMMIT" "$PUSH"
+            printf '构建分支: `%s`; commit: `%s`; push: `%s`\n' "$BRANCH" "$COMMIT" "$PUSH"
           } >> "$GITHUB_STEP_SUMMARY"
