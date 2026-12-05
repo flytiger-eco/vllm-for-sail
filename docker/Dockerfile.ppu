@@ -18,7 +18,8 @@ ARG FFMPEG_SHA256=e0b04c4b43d7e6d67cb6710334fb513adf13ac860532f30e1d0ac4c231f232
 # Official release wheel URLs and sha256 verified against the published
 # pypi_generic artifacts. The filenames carry the build-flavor local tag
 # (cu130torch2.13.0ubuntu2404oe) while the wheel metadata carries the release
-# local version (ppu2.2.1); installs resolve the metadata version.
+# local version (ppu2.2.1). uv rejects filename/metadata version mismatches,
+# so the fetch stages rename the wheels to their metadata versions.
 ARG VLLM_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_generic/vllm/0.34.0+v0.1.0.ppu2.2.1/vllm-0.34.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl
 ARG VLLM_WHEEL_SHA256=86710e11a8b0569cffc5c7ddd7be50084607c7e403909ffe1a334d3727c74a98
 ARG VLLM_SAIL_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_generic/vllm_sail/0.34.0+ppu2.2.1/vllm_sail-0.34.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl
@@ -188,17 +189,21 @@ RUN deep_select_file="$(basename "${DEEP_SELECT_WHEEL_URL}")" \
         -o "/wheels/${deep_select_file}" "${DEEP_SELECT_WHEEL_URL}" \
     && echo "${DEEP_SELECT_WHEEL_SHA256}  /wheels/${deep_select_file}" | sha256sum -c -
 
-# Normalize wrapper wheel filenames using their actual distribution metadata.
+# Normalize wheel filenames to their actual distribution metadata (name and
+# version); uv refuses to install wheels whose filename version differs.
 RUN .venv/bin/python - <<'PY'
 from pathlib import Path
 from zipfile import ZipFile
+from email.parser import BytesParser
 from packaging.utils import parse_wheel_filename
 
 for wheel in Path("/wheels").glob("*.whl"):
     with ZipFile(wheel) as archive:
         metadata, = (n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
+        version = BytesParser().parsebytes(archive.read(metadata))["Version"]
     name = metadata.split("/")[0].removesuffix(".dist-info").rsplit("-", 1)[0]
-    target = wheel.with_name(name + "-" + wheel.name.split("-", 1)[1])
+    tags = wheel.name.split("-", 2)[2]
+    target = wheel.with_name(f"{name}-{version}-{tags}")
     parse_wheel_filename(target.name)
     if target != wheel:
         assert not target.exists(), target
@@ -213,8 +218,7 @@ ARG VLLM_SAIL_WHEEL_URL
 ARG VLLM_SAIL_WHEEL_SHA256
 
 # Fetch the official v0.34.0 release pair from the office artifactory
-# pypi_generic and verify the published checksums. Keep the original basenames
-# so the downstream --no-deps installs see parseable wheel filenames.
+# pypi_generic and verify the published checksums.
 RUN mkdir -p /wheels \
     && vllm_file="$(basename "${VLLM_WHEEL_URL}")" \
     && echo "==> Fetching ${VLLM_WHEEL_URL}" \
@@ -226,6 +230,28 @@ RUN mkdir -p /wheels \
     && curl --fail --location --retry 3 --connect-timeout 30 \
         -o "/wheels/${sail_file}" "${VLLM_SAIL_WHEEL_URL}" \
     && echo "${VLLM_SAIL_WHEEL_SHA256}  /wheels/${sail_file}" | sha256sum -c -
+
+# Rename to the metadata versions: the release filenames carry the build-flavor
+# local tag, which uv rejects as a filename/metadata mismatch. The renamed
+# filenames stay parseable for the downstream --no-deps installs.
+RUN .venv/bin/python - <<'PY'
+from pathlib import Path
+from zipfile import ZipFile
+from email.parser import BytesParser
+from packaging.utils import parse_wheel_filename
+
+for wheel in Path("/wheels").glob("*.whl"):
+    with ZipFile(wheel) as archive:
+        metadata, = (n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
+        version = BytesParser().parsebytes(archive.read(metadata))["Version"]
+    name = metadata.split("/")[0].removesuffix(".dist-info").rsplit("-", 1)[0]
+    tags = wheel.name.split("-", 2)[2]
+    target = wheel.with_name(f"{name}-{version}-{tags}")
+    parse_wheel_filename(target.name)
+    if target != wheel:
+        assert not target.exists(), target
+        wheel.rename(target)
+PY
 
 FROM base AS vllm_install
 
