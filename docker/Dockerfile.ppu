@@ -4,7 +4,7 @@
 # docker build --platform linux/amd64 -f docker/Dockerfile.ppu --target framework -t vllm:ppu-dev .
 # The v0.34.0 release line uses the official empty vLLM + native vllm-sail
 # release pair (vllm 0.34.0+v0.1.0.ppu2.2.1, vllm-sail 0.34.0+ppu2.2.1, tag
-# commit efe6b90, upstream 62d4bc3). The release artifacts are published to the
+# commit 54532ad, upstream 62d4bc3). The release artifacts are published to the
 # office artifactory pypi_generic repository and fetched from there at build
 # time.
 ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-cuda13.0-py312-20261103
@@ -401,7 +401,7 @@ RUN /opt/vllm/.venv/bin/python -m compileall -q -j 4 \
     /opt/vllm/.venv/lib/python3.12/site-packages
 
 ARG VLLM_BUILD_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
-ARG VLLM_SAIL_BUILD_COMMIT=efe6b90df287674f8a896481779f944a405aa20b
+ARG VLLM_SAIL_BUILD_COMMIT=54532ad968d3ca72fda367316bc040b5d5262645
 LABEL org.opencontainers.image.source="https://github.com/flytiger-eco/vllm-for-sail" \
       org.opencontainers.image.version="0.34.0" \
       org.opencontainers.image.revision="${VLLM_BUILD_COMMIT}" \
