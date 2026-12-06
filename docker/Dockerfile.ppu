@@ -353,7 +353,7 @@ RUN /opt/vllm/.venv/bin/python -m compileall -q -j 4 \
     /opt/vllm/.venv/lib/python3.12/site-packages
 
 ARG VLLM_BUILD_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
-ARG VLLM_SAIL_BUILD_COMMIT=13c3fe4a2b0f8debf49e221dc727f3ef090d1356
+ARG VLLM_SAIL_BUILD_COMMIT=54532ad968d3ca72fda367316bc040b5d5262645
 LABEL org.opencontainers.image.source="https://github.com/flytiger-eco/vllm-for-sail" \
       org.opencontainers.image.version="0.34.0" \
       org.opencontainers.image.revision="${VLLM_BUILD_COMMIT}" \
