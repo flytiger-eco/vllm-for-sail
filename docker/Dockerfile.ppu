@@ -13,12 +13,12 @@ ARG FFMPEG_VERSION=7.1.3
 ARG FFMPEG_SHA256=e0b04c4b43d7e6d67cb6710334fb513adf13ac860532f30e1d0ac4c231f232fb
 ARG VLLM_INSTALL_MODE=packages
 # The vLLM SAIL releases/v0.35.0 checkout pins upstream vLLM v0.35.0 (4cc0dd4c).
-ARG VLLM_SAIL_SOURCE_COMMIT=0e1a1d0f3497362e0d432d7b90d763ef4ac39147
-# Both wheels come from the same sources in cudafy-for-sail run 48055146505.
-ARG VLLM_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-08-2011/vllm-0.35.1.dev0+g4cc0dd4cb95e7cbe783e2532778520cfda95b914.d20261208.empty-cp312-cp312-linux_x86_64.whl
-ARG VLLM_WHEEL_SHA256=98ca1164956beaee852e1bf48c4460c501104ef1c40b7542dd50800e892af716
-ARG VLLM_SAIL_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-08-2011/vllm_sail-0.35.0rc2.dev4+g0e1a1d0-cp312-cp312-linux_x86_64.whl
-ARG VLLM_SAIL_WHEEL_SHA256=521012472a74567897468b5ef5a359f05228e962541c701bf648075fe81eab57
+ARG VLLM_SAIL_SOURCE_COMMIT=262397f0dc9d1a34ec7dc5f74abe7e2d5bd51727
+# Both wheels come from the same sources in cudafy-for-sail run 48115706659.
+ARG VLLM_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-09-0124/vllm-0.35.1.dev0+g4cc0dd4cb95e7cbe783e2532778520cfda95b914.d20261208.empty-cp312-cp312-linux_x86_64.whl
+ARG VLLM_WHEEL_SHA256=c33d8186f3371f1ba7eea3ad9b0176276639030db642d62c191c2e152905766e
+ARG VLLM_SAIL_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-09-0124/vllm_sail-0.35.0rc2.dev5+g262397f-cp312-cp312-linux_x86_64.whl
+ARG VLLM_SAIL_WHEEL_SHA256=e7600829cabf581db3213496b13903d675b15538dfecc61c45661c52c4830c75
 ARG FLASHINFER_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-03-1238/flashinfer_python-0.7.4-1cudafyd5be9a57684d-py3-none-any.whl
 ARG FLASHINFER_WHEEL_SHA256=dbfc4e81af7b62179742a370bb07ad8fed77e8b906cf0504bc0e2ab6b01f8e99
 # Keep SDK-specific local versions; never substitute upstream CUDA packages.
@@ -315,7 +315,7 @@ pins.update({
 })
 Path("ppu-constraints.txt").write_text("".join(f"{n}=={v}\n" for n, v in sorted(pins.items())))
 Path("ppu-requirements.txt").write_text("\n".join(sorted(pins)) + "\n")
-# Retain the NumPy/TileLang FFI pins and PPU DeepGEMM/DeepSelect wheels.
+# Retain the NumPy/TileLang FFI pins and the PPU DeepGEMM wheel.
 Path("runtime-overrides.txt").write_text(
     "numpy==1.26.4\n"
     "numba==0.66.0+v0.1.0.ppu2.2.0\n"
@@ -323,8 +323,6 @@ Path("runtime-overrides.txt").write_text(
     "llvmlite===0.48.0\n"
     "apache-tvm-ffi==0.1.11\n"
     f"deep-gemm=={version('deep-gemm')}\n"
-    # The vLLM SAIL wheel still declares deep_select==1.0.0.
-    f"deep-select=={version('deep-select')}\n"
 )
 
 runtime_requirements = set()
