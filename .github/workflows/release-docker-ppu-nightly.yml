@@ -1,6 +1,11 @@
 name: Build Docker Image (PPU v0.35)
 
 on:
+  push:
+    branches:
+      - releases/0.35.0
+    paths:
+      - docker/Dockerfile.ppu
   workflow_dispatch:
     inputs:
       install_mode:
@@ -19,12 +24,16 @@ on:
 
 concurrency:
   # Both modes publish the same release tags.
-  group: ${{ github.workflow }}-${{ inputs.push && 'publish-v0.35.0' || inputs.install_mode }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'push' || inputs.push) && 'publish-v0.35.0' || inputs.install_mode }}
   cancel-in-progress: false
 
 permissions:
   contents: read
   packages: write
+
+env:
+  VLLM_INSTALL_MODE: ${{ inputs.install_mode || 'packages' }}
+  PUBLISH_IMAGE: ${{ github.event_name == 'push' || inputs.push }}
 
 jobs:
   build:
@@ -55,7 +64,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Packages
-        if: inputs.push
+        if: env.PUBLISH_IMAGE == 'true'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
@@ -68,13 +77,13 @@ jobs:
           context: .
           file: docker/Dockerfile.ppu
           platforms: linux/amd64
-          push: ${{ inputs.push }}
+          push: ${{ env.PUBLISH_IMAGE }}
           provenance: false
           tags: |
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.rolling }}
           build-args: |
-            VLLM_INSTALL_MODE=${{ inputs.install_mode }}
+            VLLM_INSTALL_MODE=${{ env.VLLM_INSTALL_MODE }}
             VLLM_BUILD_COMMIT=${{ steps.meta.outputs.commit }}
 
       - name: Summarize the build
@@ -83,12 +92,10 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           ROLLING: ${{ steps.meta.outputs.rolling }}
           COMMIT: ${{ steps.meta.outputs.commit }}
-          INSTALL_MODE: ${{ inputs.install_mode }}
-          PUSH: ${{ inputs.push }}
         run: |
           {
-            printf -- '- Wheel mode: %s\n- Build revision: %s\n' "$INSTALL_MODE" "$COMMIT"
-            if [[ "$PUSH" == true ]]; then
+            printf -- '- Wheel mode: %s\n- Build revision: %s\n' "$VLLM_INSTALL_MODE" "$COMMIT"
+            if [[ "$PUBLISH_IMAGE" == true ]]; then
               printf -- '- Published %s:%s and %s:%s\n' "$IMAGE" "$TAG" "$IMAGE" "$ROLLING"
             else
               printf -- '- Build-only run for %s:%s\n' "$IMAGE" "$TAG"

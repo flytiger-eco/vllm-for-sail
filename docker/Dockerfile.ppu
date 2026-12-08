@@ -19,8 +19,6 @@ ARG VLLM_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-08-
 ARG VLLM_WHEEL_SHA256=98ca1164956beaee852e1bf48c4460c501104ef1c40b7542dd50800e892af716
 ARG VLLM_SAIL_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-08-2011/vllm_sail-0.35.0rc2.dev4+g0e1a1d0-cp312-cp312-linux_x86_64.whl
 ARG VLLM_SAIL_WHEEL_SHA256=521012472a74567897468b5ef5a359f05228e962541c701bf648075fe81eab57
-ARG DEEP_SELECT_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/cuda/deep_select/1.0.0/1.0.0+27524c1.ppu2.2.1/deep_select-1.0.0+27524c1.ppu2.2.1-cp312-cp312-linux_x86_64.whl
-ARG DEEP_SELECT_WHEEL_SHA256=e08e1686d6295cd8ab7ac3fb6dcd0811b820c91716f49ca339d590c57811938a
 ARG FLASHINFER_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-03-1238/flashinfer_python-0.7.4-1cudafyd5be9a57684d-py3-none-any.whl
 ARG FLASHINFER_WHEEL_SHA256=dbfc4e81af7b62179742a370bb07ad8fed77e8b906cf0504bc0e2ab6b01f8e99
 # Keep SDK-specific local versions; never substitute upstream CUDA packages.
@@ -31,6 +29,7 @@ ARG PPU_PACKAGES="\
     cuda-python==13.0.0+v0.1.0.ppu2.2.0 \
     deep_ep==2.2.1+v0.1.0.ppu2.2.0 \
     deep_gemm==1.1.0+v1.1.0.ppu2.2.1 \
+    deep_select==1.0.1+v1.0.1.ppu2.2.1 \
     flash_attn==2.8.2+v1.0.0.ppu2.2.1 \
     flash_attn_3==3.0.0+v1.0.0.ppu2.2.1 \
     flash_mla==2.1.0+v1.1.1.ppu2.2.1 \
@@ -161,8 +160,6 @@ FROM base AS ppu_kernels_builder
 ARG PPU_PIP_INDEX
 ARG MAX_JOBS
 ARG PPU_PACKAGES
-ARG DEEP_SELECT_WHEEL_URL
-ARG DEEP_SELECT_WHEEL_SHA256
 ARG FLASHINFER_WHEEL_URL
 ARG FLASHINFER_WHEEL_SHA256
 
@@ -177,12 +174,6 @@ RUN source "${PPU_SDK}/envsetup.sh" ppu \
             --index-url "${PPU_PIP_INDEX}" --wheel-dir /wheels "${spec}" \
         || exit 1; \
     done
-
-RUN deep_select_file="$(basename "${DEEP_SELECT_WHEEL_URL}")" \
-    && echo "==> Fetching ${DEEP_SELECT_WHEEL_URL}" \
-    && curl --fail --location --retry 3 --connect-timeout 30 \
-        -o "/wheels/${deep_select_file}" "${DEEP_SELECT_WHEEL_URL}" \
-    && echo "${DEEP_SELECT_WHEEL_SHA256}  /wheels/${deep_select_file}" | sha256sum -c -
 
 RUN flashinfer_file="$(basename "${FLASHINFER_WHEEL_URL}")" \
     && echo "==> Fetching ${FLASHINFER_WHEEL_URL}" \
@@ -324,7 +315,7 @@ pins.update({
 })
 Path("ppu-constraints.txt").write_text("".join(f"{n}=={v}\n" for n, v in sorted(pins.items())))
 Path("ppu-requirements.txt").write_text("\n".join(sorted(pins)) + "\n")
-# Retain the requested NumPy/TileLang FFI versions and the PPU DeepGEMM wheel.
+# Retain the NumPy/TileLang FFI pins and PPU DeepGEMM/DeepSelect wheels.
 Path("runtime-overrides.txt").write_text(
     "numpy==1.26.4\n"
     "numba==0.66.0+v0.1.0.ppu2.2.0\n"
@@ -332,6 +323,8 @@ Path("runtime-overrides.txt").write_text(
     "llvmlite===0.48.0\n"
     "apache-tvm-ffi==0.1.11\n"
     f"deep-gemm=={version('deep-gemm')}\n"
+    # The vLLM SAIL wheel still declares deep_select==1.0.0.
+    f"deep-select=={version('deep-select')}\n"
 )
 
 runtime_requirements = set()
