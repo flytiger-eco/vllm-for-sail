@@ -4,6 +4,6 @@
 # eco-replace: torch==2.13.0+v0.2.0.ppu2.2.1
 # eco-replace: deep_ep==2.2.2+v0.1.0.ppu2.2.1
 # eco-replace: flashinfer-python==0.6.18+v0.2.0.ppu2.2.0
-# eco-replace: sailify==v1.0.1.ppu2.2.1
+# eco-replace: sailify==1.0.1+ppu2.2.1
 # eco-replace: tilelang==0.1.12+v0.2.0.ppu2.2.1
 # eco-replace: torchao==0.17.0+v0.1.0.ppu2.2.1
