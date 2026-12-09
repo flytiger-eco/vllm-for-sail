@@ -65,9 +65,12 @@ jobs:
           if [[ "$VLLM_INSTALL_MODE" == source ]]; then
             suffix=-source
           fi
-          tag_prefix=latest
+          tag_prefix=v0.34.0
           rolling_tag=
-          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/heads/releases/latest ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            rolling_tag="nightly-${tag_prefix}"
+          elif [[ "$GITHUB_REF" == refs/heads/releases/latest ]]; then
+            tag_prefix=latest
             rolling_tag="nightly-${tag_prefix}${suffix}"
           fi
           image="ghcr.io/${owner_lc}/vllm-ppu-nightly"
