@@ -1,6 +1,6 @@
 name: Release Docker Images Nightly (PPU)
 
-# Scheduled runs build v0.34.0; manual runs build their selected branch or tag.
+# Scheduled runs build releases/latest; manual runs use their selected branch or tag.
 on:
   push:
     branches:
@@ -16,7 +16,7 @@ on:
         options:
           - packages
           - source
-        default: packages
+        default: source
       push:
         description: 'Push images to GitHub Packages (ghcr.io); disable for a build-only run'
         required: false
@@ -27,7 +27,7 @@ on:
     - cron: '0 16 * * *'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'v0.34.0' || format('{0}-{1}', github.ref, inputs.install_mode || 'packages') }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'releases/latest' || github.ref }}-${{ inputs.install_mode || 'source' }}
   cancel-in-progress: false
 
 permissions:
@@ -35,7 +35,7 @@ permissions:
   packages: write
 
 env:
-  VLLM_INSTALL_MODE: ${{ inputs.install_mode || 'packages' }}
+  VLLM_INSTALL_MODE: ${{ inputs.install_mode || 'source' }}
 
 jobs:
   build:
@@ -45,7 +45,7 @@ jobs:
       - name: Checkout build ref
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.event_name == 'schedule' && 'refs/heads/releases/0.34.0' || github.sha }}
+          ref: ${{ github.event_name == 'schedule' && 'refs/heads/releases/latest' || github.sha }}
           submodules: recursive
           persist-credentials: false
 
@@ -65,12 +65,9 @@ jobs:
           if [[ "$VLLM_INSTALL_MODE" == source ]]; then
             suffix=-source
           fi
-          tag_prefix=v0.34.0
+          tag_prefix=latest
           rolling_tag=
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            rolling_tag="nightly-${tag_prefix}"
-          elif [[ "$GITHUB_REF" == refs/heads/releases/latest ]]; then
-            tag_prefix=latest
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/heads/releases/latest ]]; then
             rolling_tag="nightly-${tag_prefix}${suffix}"
           fi
           image="ghcr.io/${owner_lc}/vllm-ppu-nightly"
@@ -99,6 +96,8 @@ jobs:
           platforms: linux/amd64
           push: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
           provenance: false
+          # A moving source ref must be fetched again even when Docker inputs are unchanged.
+          no-cache-filters: ${{ env.VLLM_INSTALL_MODE == 'source' && 'vllm_wheels' || '' }}
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
             VLLM_INSTALL_MODE=${{ env.VLLM_INSTALL_MODE }}

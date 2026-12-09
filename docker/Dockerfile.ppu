@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Build from this Dockerfile-only branch; no local vLLM sources are required.
 # docker build --platform linux/amd64 -f docker/Dockerfile.ppu -t vllm:ppu .
-# docker build --platform linux/amd64 -f docker/Dockerfile.ppu --build-arg VLLM_INSTALL_MODE=source -t vllm:ppu-source .
+# docker build --platform linux/amd64 -f docker/Dockerfile.ppu --build-arg VLLM_INSTALL_MODE=packages -t vllm:ppu-packages .
 # docker build --platform linux/amd64 -f docker/Dockerfile.ppu --target framework -t vllm:ppu-dev .
 ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-cuda13.0-py312-20261103
 ARG PPU_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
@@ -11,18 +11,13 @@ ARG MAX_JOBS=16
 ARG CPU_TEST_PYTHON_VERSION=3.12
 ARG FFMPEG_VERSION=7.1.3
 ARG FFMPEG_SHA256=e0b04c4b43d7e6d67cb6710334fb513adf13ac860532f30e1d0ac4c231f232fb
-ARG VLLM_INSTALL_MODE=packages
-ARG VLLM_SAIL_BUILD_COMMIT=77a953ac17e2cc3f7bfc391804be2482ec13fdbe
+ARG VLLM_INSTALL_MODE=source
+ARG VLLM_SAIL_BUILD_REF=main
 # Published wheel URLs and matching SHA-256 digests.
 ARG VLLM_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_generic/vllm/0.34.0+v0.1.0.ppu2.2.1/vllm-0.34.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl
 ARG VLLM_WHEEL_SHA256=aae841b6c57dcc79b7aa9a38abf450de34f5b9bb893fff756e14eb1d0a182d3e
 ARG VLLM_SAIL_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_generic/vllm_sail/0.34.0+ppu2.2.1/vllm_sail-0.34.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl
 ARG VLLM_SAIL_WHEEL_SHA256=c0861667c556d843a5e5eb9503b3759e0fc2f90c4a48ed368429fde5b08260a8
-ARG DEEP_SELECT_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_select/1.0.1+v1.0.1.ppu2.2.1/deep_select-1.0.1+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl
-ARG DEEP_SELECT_WHEEL_SHA256=ef5f2729488e63fcea04e38bd625da796875f42e5961a326ca7e35881a4ca209
-# Published SAIL requires DeepSelect 1.0.1; the source checkout requires 1.0.0.
-ARG DEEP_SELECT_SOURCE_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/cuda/deep_select/1.0.0/1.0.0+27524c1.ppu2.2.1/deep_select-1.0.0+27524c1.ppu2.2.1-cp312-cp312-linux_x86_64.whl
-ARG DEEP_SELECT_SOURCE_WHEEL_SHA256=e08e1686d6295cd8ab7ac3fb6dcd0811b820c91716f49ca339d590c57811938a
 ARG FLASHINFER_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-03-1238/flashinfer_python-0.7.4-1cudafyd5be9a57684d-py3-none-any.whl
 ARG FLASHINFER_WHEEL_SHA256=dbfc4e81af7b62179742a370bb07ad8fed77e8b906cf0504bc0e2ab6b01f8e99
 # Keep SDK-specific local versions; never substitute upstream CUDA packages.
@@ -33,6 +28,7 @@ ARG PPU_PACKAGES="\
     cuda-python==13.0.0+v0.1.0.ppu2.2.0 \
     deep_ep==2.2.1+v0.1.0.ppu2.2.0 \
     deep_gemm==1.1.0+v1.1.0.ppu2.2.1 \
+    deep_select==1.0.1+v1.0.1.ppu2.2.1 \
     flash_attn==2.8.2+v1.0.0.ppu2.2.1 \
     flash_attn_3==3.0.0+v1.0.0.ppu2.2.1 \
     flash_mla==2.1.0+v1.1.0.ppu2.2.1 \
@@ -163,11 +159,6 @@ FROM base AS ppu_kernels_builder
 ARG PPU_PIP_INDEX
 ARG MAX_JOBS
 ARG PPU_PACKAGES
-ARG VLLM_INSTALL_MODE
-ARG DEEP_SELECT_WHEEL_URL
-ARG DEEP_SELECT_WHEEL_SHA256
-ARG DEEP_SELECT_SOURCE_WHEEL_URL
-ARG DEEP_SELECT_SOURCE_WHEEL_SHA256
 ARG FLASHINFER_WHEEL_URL
 ARG FLASHINFER_WHEEL_SHA256
 
@@ -183,16 +174,6 @@ RUN source "${PPU_SDK}/envsetup.sh" ppu \
         || exit 1; \
     done
 
-RUN if [ "$VLLM_INSTALL_MODE" = source ]; then \
-        DEEP_SELECT_WHEEL_URL="$DEEP_SELECT_SOURCE_WHEEL_URL"; \
-        DEEP_SELECT_WHEEL_SHA256="$DEEP_SELECT_SOURCE_WHEEL_SHA256"; \
-    fi \
-    && deep_select_file="$(basename "${DEEP_SELECT_WHEEL_URL}")" \
-    && echo "==> Fetching ${DEEP_SELECT_WHEEL_URL}" \
-    && curl --fail --location --retry 3 --connect-timeout 30 \
-        -o "/wheels/${deep_select_file}" "${DEEP_SELECT_WHEEL_URL}" \
-    && echo "${DEEP_SELECT_WHEEL_SHA256}  /wheels/${deep_select_file}" | sha256sum -c -
-
 RUN flashinfer_file="$(basename "${FLASHINFER_WHEEL_URL}")" \
     && echo "==> Fetching ${FLASHINFER_WHEEL_URL}" \
     && curl --fail --location --retry 3 --connect-timeout 30 \
@@ -206,7 +187,7 @@ ARG PPU_BASE_IMAGE
 ARG VLLM_INSTALL_MODE
 # Leave unset to use the source builder's memory-aware job count.
 ARG BUILD_JOBS
-ARG VLLM_SAIL_BUILD_COMMIT
+ARG VLLM_SAIL_BUILD_REF
 ARG VLLM_WHEEL_URL
 ARG VLLM_WHEEL_SHA256
 ARG VLLM_SAIL_WHEEL_URL
@@ -236,10 +217,6 @@ case "$VLLM_INSTALL_MODE" in
         download_wheel vllm_sail "$VLLM_SAIL_WHEEL_URL" "$VLLM_SAIL_WHEEL_SHA256"
         ;;
     source)
-        if [[ ! "$VLLM_SAIL_BUILD_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            printf 'VLLM_SAIL_BUILD_COMMIT must be a full Git commit SHA\n' >&2
-            exit 1
-        fi
         source "${PPU_SDK}/envsetup.sh"
         export PATH="/opt/vllm/.venv/bin:/root/.cargo/bin:$PATH"
         export PIP_INDEX_URL="$PIP_DEFAULT_INDEX" PIP_EXTRA_INDEX_URL=''
@@ -254,9 +231,9 @@ case "$VLLM_INSTALL_MODE" in
         git init /build/vllm-sail
         cd /build/vllm-sail
         git remote add origin https://github.com/vllm-project/vllm-sail.git
-        git fetch --tags origin "$VLLM_SAIL_BUILD_COMMIT"
+        git fetch --tags -- origin "$VLLM_SAIL_BUILD_REF"
         git checkout --detach FETCH_HEAD
-        test "$(git rev-parse HEAD)" = "$VLLM_SAIL_BUILD_COMMIT"
+        printf 'vllm-sail ref=%s commit=%s\n' "$VLLM_SAIL_BUILD_REF" "$(git rev-parse HEAD)"
         git submodule update --init --recursive
 
         # The upstream builder compiles empty vLLM with Rust, then the
@@ -336,7 +313,7 @@ pins.update({
 })
 Path("ppu-constraints.txt").write_text("".join(f"{n}=={v}\n" for n, v in sorted(pins.items())))
 Path("ppu-requirements.txt").write_text("\n".join(sorted(pins)) + "\n")
-# Retain the requested NumPy/TileLang FFI versions and the PPU DeepGEMM wheel.
+# Source dependency pins may lag the SDK wheels already installed above.
 Path("runtime-overrides.txt").write_text(
     "numpy==1.26.4\n"
     "numba==0.66.0+v0.1.0.ppu2.2.0\n"
@@ -344,6 +321,7 @@ Path("runtime-overrides.txt").write_text(
     "llvmlite===0.48.0\n"
     "apache-tvm-ffi==0.1.11\n"
     f"deep-gemm=={version('deep-gemm')}\n"
+    f"deep-select=={version('deep-select')}\n"
 )
 
 runtime_requirements = set()
@@ -438,12 +416,12 @@ RUN /opt/vllm/.venv/bin/python -m compileall -q -j 4 \
     /opt/vllm/.venv/lib/python3.12/site-packages
 
 ARG VLLM_BUILD_COMMIT=baf1dbedbdfdd45ef1f77740c7a9752b520998c0
-ARG VLLM_SAIL_BUILD_COMMIT
+ARG VLLM_SAIL_BUILD_REF
 ARG VLLM_INSTALL_MODE
 LABEL org.opencontainers.image.source="https://github.com/flytiger-eco/vllm-for-sail" \
       org.opencontainers.image.version="0.34.0" \
       org.opencontainers.image.revision="${VLLM_BUILD_COMMIT}" \
-      ai.vllm.sail.revision="${VLLM_SAIL_BUILD_COMMIT}" \
+      ai.vllm.sail.ref="${VLLM_SAIL_BUILD_REF}" \
       ai.vllm.install-mode="${VLLM_INSTALL_MODE}"
 
 EXPOSE 8000
