@@ -65,19 +65,11 @@ jobs:
           if [[ "$VLLM_INSTALL_MODE" == source ]]; then
             suffix=-source
           fi
-          tag_prefix=v0.34.0
-          rolling_tag=
+          image="ghcr.io/${owner_lc}/vllm-ppu"
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            rolling_tag="nightly-${tag_prefix}"
-          elif [[ "$GITHUB_REF" == refs/heads/releases/latest ]]; then
-            tag_prefix=latest
-            rolling_tag="nightly-${tag_prefix}${suffix}"
+            image+="-nightly"
           fi
-          image="ghcr.io/${owner_lc}/vllm-ppu-nightly"
-          tags="${image}:${tag_prefix}-${date_tag}-cuda13.0.0-sdk2.2.1-${short_sha}${suffix}"
-          if [[ -n "$rolling_tag" ]]; then
-            tags+=$'\n'"${image}:${rolling_tag}"
-          fi
+          tags="${image}:latest-${date_tag}-cuda13.0.0-sdk2.2.1-${short_sha}${suffix}"
           {
             printf 'commit=%s\n' "$commit"
             printf 'tags<<EOF\n%s\nEOF\n' "$tags"
