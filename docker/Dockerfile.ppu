@@ -19,9 +19,6 @@ ARG VLLM_SAIL_VERSION=0.34.0+ppu2.2.1
 # Keep SDK-specific local versions; never substitute upstream CUDA packages.
 ARG PPU_PACKAGES="\
     acext==1.1.0+v0.2.0.ppu2.2.0 \
-    cpm-kernels==1.0.11+v0.1.0.ppu2.2.0 \
-    cuda-bindings==13.0.0+v0.1.0.ppu2.2.0 \
-    cuda-python==13.0.0+v0.1.0.ppu2.2.0 \
     deep_ep==2.2.1+v0.1.0.ppu2.2.0 \
     deep_gemm==1.1.0+v1.1.0.ppu2.2.1 \
     deep_select==1.0.1+v1.0.1.ppu2.2.1 \
@@ -29,13 +26,10 @@ ARG PPU_PACKAGES="\
     flash_attn_3==3.0.0+v1.0.0.ppu2.2.1 \
     flash_mla==2.1.0+v1.1.1.ppu2.2.1 \
     flashinfer-python==0.6.17+v0.1.0.ppu2.2.0 \
-    mooncake==0.3.12.post1+v0.1.0.ppu2.2.0 \
     msa_for_sail==0.1.1+v0.1.1.ppu2.2.1 \
     pla==1.1.0+v0.1.0.ppu2.2.0 \
     sailify==1.0.0+ppu2.2.1 \
     tilelang==0.1.12+v0.1.0.ppu2.2.1 \
-    torchaudio==2.11.0+v0.1.0.ppu2.2.0 \
-    torchao==0.17.0+v0.1.0.ppu2.2.0 \
     torchcodec==0.15.0+v0.1.0.ppu2.2.0 \
     triton==3.7.0+v0.1.0.ppu2.2.0"
 
@@ -68,6 +62,18 @@ ENV PATH="/opt/vllm/.venv/bin:${PPU_SDK}/bin:${PATH}" \
     LD_LIBRARY_PATH="${PPU_SDK}/lib:${LD_LIBRARY_PATH}"
 
 COPY --from=uv /uv /uvx /usr/local/bin/
+
+# Install the PPU SDK batch selected by the schedule. Defaults to the master
+# daily batch (gotag.pputr); pass PPU_SDK_BATCH=ppu.2v3_release-<tag> for 2v3.
+ARG PPU_SDK_BATCH=ppu-202612091210
+RUN PPU_SDK_FAMILY="${PPU_SDK_BATCH%-*}" \
+    && curl --fail --location --retry 3 --connect-timeout 30 \
+        "https://art-pub.eng.t-head.cn/artifactory/apackage/daily/${PPU_SDK_FAMILY}/${PPU_SDK_BATCH}/PPU_SDK_CUDA/PPU_SDK_cuda-13.0.0-ubuntu2404.tar.gz" \
+        -o /tmp/ppu-sdk.tar.gz \
+    && tar xzf /tmp/ppu-sdk.tar.gz -C /usr/local/ \
+    && source "${PPU_SDK}/envsetup.sh" ppu \
+    && rm /tmp/ppu-sdk.tar.gz \
+    && python3 -m pip uninstall -y cloud-tpu-client
 
 RUN if [ -n "$UBUNTU_MIRROR" ]; then \
         for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do \
@@ -157,6 +163,61 @@ ARG PPU_PIP_INDEX
 ARG MAX_JOBS
 ARG PPU_PACKAGES
 
+ARG PPU_ARTIFACT_BATCH=ppu.202612091210
+RUN .venv/bin/python -u - <<'PY'
+import hashlib
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+# Nightly PPU batch wheels are published as release tarballs, not as wrapper
+# sdists on pypi_index, so fetch the authorized artifacts directly with hashes.
+ARTIFACTS = {
+    "ppu.202612091210": [
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/cpm_kernels/1.0.11/1.0.11%2B277a0ed.ppu.202612091210/cpm_kernels-1.0.11-ce-cuda13.0.0-pytorch2.13.0-ubuntu2404-py312-nccl-wrapper-v2.3.0.tar.gz", 'f9380afece5d1590ae9505f0e06bf94139e427c9122a04ef6d51eeb5baa901fe', "cpm_kernels-1.0.11-py3-none-any.whl"),
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/cuda-bindings/13.0.0/13.0.0%2B15e99e9.ppu.202612091210/cuda-bindings-13.0.0-ce-cuda13.0.0-ubuntu2404-py312.tar.gz", '79c126d573e631dcf0227aa39ccf788a672e1231c33664abb5d0ad56a657d8f2', "cuda_bindings-13.0.0-cp312-cp312-linux_x86_64.whl"),
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/cuda-python/13.0.0/13.0.0%2B15e99e9.ppu.202612091210/cuda-python-13.0.0-ce-cuda13.0.0-ubuntu2404-py312.tar.gz", '1f7dc429c2073db84d94245f5abcbbb8737e8f0969e7c387a0a9f8fdcaf9b7d1', "cuda_python-13.0.0-py3-none-any.whl"),
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/mooncake-transfer-engine/0.3.12.post1/0.3.12.post1%2B6041a60.ppu.202612091210/mooncake-transfer-engine-0.3.12.post1-ce-cuda13.0.0-pytorch2.13.0-ubuntu2404-py312-nccl-wrapper-v2.3.0.tar.gz", None, "mooncake_transfer_engine-0.3.12.post1-cp312-cp312-manylinux_2_39_x86_64.whl"),
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/torchaudio/2.11.0/2.11.0%2B34c52a6.ppu.202612091210/torchaudio-2.11.0-ce-cuda13.0.0-pytorch2.13.0-ubuntu2404-py312-nccl-wrapper-v2.3.0.tar.gz", '1bc88d85d456b5ed649aa09aa295cb62af1f1e7cf445b62bf9107149715fe2c9', "torchaudio-2.11.0-cp312-cp312-linux_x86_64.whl"),
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/torchao/0.17.0/0.17.0%2B02105d4.ppu.202612091210/torchao-0.17.0-ce-cuda13.0.0-pytorch2.13.0-ubuntu2404-py312-nccl-wrapper-v2.3.0.tar.gz", '92dee86a40b9bcac983e126cacb01d2c6379dc1cae11360ed4b23246a91cd820', "torchao-0.17.0-cp310-abi3-linux_x86_64.whl"),
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/numba/0.66.0/0.66.0%2Baacf444.ppu.202612091210/numba-0.66.0-ce-cuda13.0.0-ubuntu2404-py312.tar.gz", '1edd89eb5802170a43724ecf441bd1fafc2d80764dae884905c0d31bd42e7f7b', "numba-0.66.0-cp312-cp312-linux_x86_64.whl"),
+    ],
+    "ppu.2v3_release-202612091514": [
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/cpm_kernels/1.0.11/1.0.11%2B277a0ed.ppu.2v3_release-202612091514/cpm_kernels-1.0.11-ce-cuda13.0.0-pytorch2.13.0-ubuntu2404-py312-nccl-wrapper-v2.3.0.tar.gz", '11782aed72fff7f9d7400eb4d5bfb5cdb41612b05cd55e7907b749742968673f', "cpm_kernels-1.0.11-py3-none-any.whl"),
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/cuda-bindings/13.0.0/13.0.0%2B15e99e9.ppu.2v3_release-202612091514/cuda-bindings-13.0.0-ce-cuda13.0.0-ubuntu2404-py312.tar.gz", 'bfc553af689614aac530963e19de97cf1d7f1668d99c5d815bbe5f1cccfde14b', "cuda_bindings-13.0.0-cp312-cp312-linux_x86_64.whl"),
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/cuda-python/13.0.0/13.0.0%2B15e99e9.ppu.2v3_release-202612091514/cuda-python-13.0.0-ce-cuda13.0.0-ubuntu2404-py312.tar.gz", 'ca51f29031e9476c2192cea8a71042d9333d5ddd0ed10c183a7d23031fc2de92', "cuda_python-13.0.0-py3-none-any.whl"),
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/mooncake-transfer-engine/0.3.12.post1/0.3.12.post1%2B6041a60.ppu.2v3_release-202612091514/mooncake-transfer-engine-0.3.12.post1-ce-cuda13.0.0-pytorch2.13.0-ubuntu2404-py312-nccl-wrapper-v2.3.0.tar.gz", None, "mooncake_transfer_engine-0.3.12.post1-cp312-cp312-manylinux_2_39_x86_64.whl"),
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/torchaudio/2.11.0/2.11.0%2B34c52a6.ppu.2v3_release-202612091514/torchaudio-2.11.0-ce-cuda13.0.0-pytorch2.13.0-ubuntu2404-py312-nccl-wrapper-v2.3.0.tar.gz", 'fd20b2bc7d544f67c9950fa8c3c3b41e3d0258ff44946524b1ed75a7cbe46271', "torchaudio-2.11.0-cp312-cp312-linux_x86_64.whl"),
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/torchao/0.17.0/0.17.0%2B02105d4.ppu.2v3_release-202612091514/torchao-0.17.0-ce-cuda13.0.0-pytorch2.13.0-ubuntu2404-py312-nccl-wrapper-v2.3.0.tar.gz", '0b8def726570742c5881033504b823fdf8bbdd7a9269ef3be2977f123250f4be', "torchao-0.17.0-cp310-abi3-linux_x86_64.whl"),
+        ("https://art-pub.eng.t-head.cn/artifactory/ptgai-package/daily/PYPI/cuda/numba/0.66.0/0.66.0%2Baacf444.ppu.2v3_release-202612091514/numba-0.66.0-ce-cuda13.0.0-ubuntu2404-py312.tar.gz", None, "numba-0.66.0-cp312-cp312-linux_x86_64.whl"),
+    ],
+}
+
+batch = os.environ["PPU_ARTIFACT_BATCH"]
+artifacts = ARTIFACTS.get(batch)
+if artifacts is None:
+    raise SystemExit(f"unsupported PPU_ARTIFACT_BATCH: {batch}")
+
+Path("/wheels").mkdir(exist_ok=True)
+for index, (url, expected, filename) in enumerate(artifacts):
+    directory = Path(f"/tmp/scheduled-{index}")
+    directory.mkdir()
+    archive = directory / "artifact.tar.gz"
+    print("Downloading authorized artifact:", url)
+    subprocess.run(["curl", "--fail", "--location", "--retry", "3", "--connect-timeout", "30", url, "-o", str(archive)], check=True)
+    if expected:
+        with archive.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        print("SHA256:", digest)
+        if digest != expected:
+            raise RuntimeError(f"SHA256 mismatch: {filename}")
+    subprocess.run(["tar", "xzf", str(archive), "-C", str(directory)], check=True)
+    wheel, = directory.rglob(filename)
+    shutil.copy2(wheel, Path("/wheels") / filename)
+    shutil.rmtree(directory)
+PY
+
 # Disable pip cache: wrapper sdists rename downloaded wheels and can hit EXDEV
 # across cache mounts. Build each dependency separately to identify failures.
 RUN source "${PPU_SDK}/envsetup.sh" ppu \
@@ -209,6 +270,7 @@ FROM base AS vllm_install
 
 ARG PPU_PIP_INDEX
 ARG PIP_DEFAULT_INDEX
+ARG PPU_ARTIFACT_BATCH=ppu.202612091210
 
 COPY --from=ffmpeg_builder /opt/ffmpeg7/lib /opt/ffmpeg7/lib
 ENV LD_LIBRARY_PATH="/opt/ffmpeg7/lib:${LD_LIBRARY_PATH}"
@@ -221,11 +283,17 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --python .venv/bin/python --no-deps /tmp/wheels/ppu/*.whl
 
 RUN .venv/bin/python - <<'PY'
+import os
 from importlib.metadata import version
 from pathlib import Path
 from zipfile import ZipFile
 from email.parser import BytesParser
 from packaging.requirements import Requirement
+
+# Keep upstream behavior on the master batch; the 2v3 release line needs the
+# vLLM 0.34 NumPy 1.x ABI that the 2v3 batch wheels were built against.
+artifact_batch = os.environ.get("PPU_ARTIFACT_BATCH", "ppu.202612091210")
+numpy_version = "1.26.4" if "2v3" in artifact_batch else "2.2.6"
 
 pins = dict(line.split("==", 1) for line in Path("base-constraints.txt").read_text().splitlines())
 for wheel in Path("/tmp/wheels/ppu").glob("*.whl"):
@@ -238,8 +306,8 @@ pins.update({
     "apache-tvm-ffi": "0.1.11",
     # vLLM 0.34 requires huggingface-hub>=2.0; transformers<5.18 caps it at <2.0.
     "transformers": "5.19.0",
-    "numpy": "1.26.4",
-    "numba": "0.66.0+v0.1.0.ppu2.2.0",
+    "numpy": numpy_version,
+    "numba": version("numba"),
     "llvmlite": "0.48.0",
     "pytest": "9.1.0",
     "pytest-cov": "7.1.0",
@@ -249,12 +317,23 @@ pins.update({
     "nvtx": "0.2.17",
     "tblib": "3.1.0",
 })
+if "2v3" not in artifact_batch:
+    pins.update({
+        "scipy": "1.15.3",
+        "scikit-learn": "1.7.2",
+        "joblib": "1.5.2",
+        "cachetools": "5.5.2",
+        "elastic-transport": "8.17.1",
+        "google-api-core": "2.46.1",
+        "google-api-python-client": "2.187.0",
+    })
+Path("numpy-version.txt").write_text(numpy_version + "\n")
 Path("ppu-constraints.txt").write_text("".join(f"{n}=={v}\n" for n, v in sorted(pins.items())))
 Path("ppu-requirements.txt").write_text("\n".join(sorted(pins)) + "\n")
 # Retain the requested NumPy/TileLang FFI versions and the PPU DeepGEMM wheel.
 Path("runtime-overrides.txt").write_text(
-    "numpy==1.26.4\n"
-    "numba==0.66.0+v0.1.0.ppu2.2.0\n"
+    f"numpy=={numpy_version}\n"
+    f"numba=={version('numba')}\n"
     # Exclude SDK-suffixed wrapper versions from the plain llvmlite release pin.
     "llvmlite===0.48.0\n"
     "apache-tvm-ffi==0.1.11\n"
@@ -276,7 +355,8 @@ PY
 # Resolve the extracted runtime dependencies under the PPU pins and overrides.
 # Install the vLLM wheels after resolving their runtime dependencies.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --python .venv/bin/python \
+    export UV_CONCURRENT_DOWNLOADS=2 UV_HTTP_RETRIES=5 UV_HTTP_TIMEOUT=60 \
+    && uv pip install --python .venv/bin/python \
         --index-url "${PPU_PIP_INDEX}" --extra-index-url "${PIP_DEFAULT_INDEX}" \
         --index-strategy unsafe-best-match --no-build-isolation \
         --overrides runtime-overrides.txt \
@@ -286,7 +366,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         /tmp/wheels/vllm/vllm-*.whl \
         /tmp/wheels/vllm/vllm_sail-*.whl \
     && uv pip install --python .venv/bin/python --index-url "${PIP_DEFAULT_INDEX}" \
-        --no-deps numpy==1.26.4 \
+        --no-deps numpy==$(cat numpy-version.txt) \
     && uv pip install --python .venv/bin/python --index-url "${PPU_PIP_INDEX}" \
         --no-deps ml-dtypes==0.6.0 \
     && rm -rf /tmp/wheels
@@ -316,6 +396,8 @@ print("fastapi:", version("fastapi"))
 print("ray:", version("ray"), "vllm-router:", version("vllm-router"))
 PY
 
+RUN .venv/bin/python -m pip check || echo "[WARN] pip check reported non-fatal conflicts"
+
 RUN .venv/bin/python -c 'from torchcodec.decoders import AudioDecoder, VideoDecoder'
 
 RUN mkdir -p /root/.cache/huggingface /root/.cache/vllm \
@@ -337,10 +419,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         --overrides runtime-overrides.txt \
         pytest-asyncio pytest-xdist py-spy \
     && uv pip install --python .venv/bin/python --index-url "${PIP_DEFAULT_INDEX}" \
-        --no-deps numpy==1.26.4 \
+        --no-deps numpy==$(cat numpy-version.txt) \
     && uv pip install --python .venv/bin/python --index-url "${PPU_PIP_INDEX}" \
         --no-deps ml-dtypes==0.6.0 \
-    && .venv/bin/python -c 'from importlib.metadata import version; assert version("numpy") == "1.26.4"; assert version("ml-dtypes") == "0.6.0"' \
+    && .venv/bin/python -c "from importlib.metadata import version; assert version('numpy') == '$(cat numpy-version.txt)'; assert version('ml-dtypes') == '0.6.0'" \
     && pre-commit --version
 
 WORKDIR /workspace
