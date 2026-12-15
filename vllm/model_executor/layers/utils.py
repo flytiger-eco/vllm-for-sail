@@ -318,10 +318,74 @@ def cpu_unquantized_gemm(
     return layer.cpu_linear(x, weight, bias)
 
 
+def ppu_bf16_deepgemm_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    # Imported lazily so the DeepGEMM package is only touched on PPU.
+    from vllm.utils.ppu_deep_gemm import bf16_dense_linear
+
+    return bf16_dense_linear(x, weight, bias)
+
+
+def _fake_ppu_bf16_deepgemm_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    dtype = x.dtype if bias is None else torch.result_type(x, bias)
+    return x.new_empty((*x.shape[:-1], weight.shape[0]), dtype=dtype)
+
+
+if current_platform.is_ppu():
+    direct_register_custom_op(
+        op_name="ppu_bf16_deepgemm_linear",
+        op_func=ppu_bf16_deepgemm_linear,
+        mutates_args=[],
+        fake_impl=_fake_ppu_bf16_deepgemm_linear,
+    )
+
+
+def ppu_unquantized_gemm(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+):
+    # The backend choice is made once in `select_ppu_unquantized_gemm`; the
+    # flag is a constant here so torch.compile can fold it away.
+    if getattr(layer, "_ppu_bf16_deepgemm", False) and x.dtype == torch.bfloat16:
+        return torch.ops.vllm.ppu_bf16_deepgemm_linear(x, weight, bias)
+    return default_unquantized_gemm(layer, x, weight, bias)
+
+
+def select_ppu_unquantized_gemm(layer: torch.nn.Module) -> None:
+    """Choose the BF16 dense backend for one layer before graph capture."""
+    if not current_platform.is_ppu():
+        return
+    from vllm.utils.ppu_deep_gemm import (
+        bf16_dense_deepgemm_available,
+        bf16_dense_deepgemm_weight_ok,
+    )
+
+    weight = getattr(layer, "weight", None)
+    enabled = (
+        isinstance(weight, torch.Tensor)
+        and bf16_dense_deepgemm_available()
+        and bf16_dense_deepgemm_weight_ok(weight)
+    )
+    layer._ppu_bf16_deepgemm = enabled
+    if enabled:
+        logger.info_once("PPU: routing unquantized BF16 dense GEMMs to DeepGEMM.")
+
+
 def dispatch_unquantized_gemm() -> Callable[..., torch.Tensor]:
     if current_platform.is_rocm():
         return rocm_unquantized_gemm
     elif current_platform.is_cpu():
         return cpu_unquantized_gemm
+    elif current_platform.is_ppu():
+        return ppu_unquantized_gemm
     else:
         return default_unquantized_gemm

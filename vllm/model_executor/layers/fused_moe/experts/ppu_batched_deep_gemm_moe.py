@@ -40,6 +40,8 @@ from vllm.utils.ppu_deep_gemm import (
     get_mk_alignment_for_contiguous_layout,
     is_deep_gemm_e8m0_used,
     is_deep_gemm_supported,
+    is_v900,
+    supports_grouped_gemm,
 )
 from vllm.utils.math_utils import cdiv, round_up
 
@@ -493,7 +495,7 @@ def _silu_mul_mxfp4_quant_deep_gemm(
     # Pointers ---------------------------------------------------------------
     input_ptr,   # bf16 activations (E, T, 2*H)
     y_q_ptr,     # packed fp4 output (E, T, H//2), uint8
-    y_s_ptr,     # mxfp4 scales (E, H//32//2, T), uint16 (packed E8M0 pairs, col-major)
+    y_s_ptr,     # E8M0 pairs on older PPUs, float32 on V900
     counts_ptr,  # int32 valid tokens per expert (E,)
     # Sizes ------------------------------------------------------------------
     H: tl.constexpr,   # hidden dimension (output half, i.e. H = N//2)
@@ -505,10 +507,11 @@ def _silu_mul_mxfp4_quant_deep_gemm(
     stride_yq_e,
     stride_yq_t,
     stride_yq_h,
-    # Strides for y_s (elements): layout [E, H//32//2, T] ------------------
+    # Strides in expert, scale group (or pair), token order.
     stride_ys_e,
-    stride_ys_h,   # stride along H//32//2 dim (hidden dim, second dim)
-    stride_ys_t,   # stride along T dim (fastest, third dim)
+    stride_ys_h,
+    stride_ys_t,
+    FP32_SCALES: tl.constexpr,
     # Meta -------------------------------------------------------------------
     BLOCK_N: tl.constexpr,
     NUM_STAGES: tl.constexpr,
@@ -520,8 +523,8 @@ def _silu_mul_mxfp4_quant_deep_gemm(
 
     Grid: (hidden_dim_split, token_blocks_per_expert, expert_num)
 
-    Scale output layout: [E, H//32//2, T] uint16 (col-major: H//32//2 is contiguous over T).
-    Packing: uint16 = lo_e8m0 | (hi_e8m0 << 8), where lo/hi are adjacent groups.
+    V900 stores [E, T, H//32] float scales. Earlier PPUs store two
+    adjacent exponents per uint16 in [E, H//64, T] order.
     """
     GROUP_SIZE: tl.constexpr = 32  # mxfp4 block size
     QUANT_MAX: tl.constexpr = 6.0  # max abs value of e2m1
@@ -551,9 +554,12 @@ def _silu_mul_mxfp4_quant_deep_gemm(
     offs_out_d = hidden_dim_block_index * (BLOCK_N // 2) + tl.arange(0, BLOCK_N // 2)
     y_q_ptr_offs = y_q_ptr + expert_id * stride_yq_e + offs_out_d * stride_yq_h
 
-    # Scale offsets: one uint16 pair per 2*GROUP_SIZE elements
-    # Layout [E, H//32//2, T]: stride_ys_h along H//32//2 dim, stride_ys_t along T dim
-    offs_scale_pairs = hidden_dim_block_index * NUM_SCALE_PAIRS + tl.arange(0, NUM_SCALE_PAIRS)
+    if FP32_SCALES:
+        offs_scale = hidden_dim_block_index * NUM_GROUPS + tl.arange(0, NUM_GROUPS)
+    else:
+        offs_scale = (
+            hidden_dim_block_index * NUM_SCALE_PAIRS + tl.arange(0, NUM_SCALE_PAIRS)
+        )
 
     mask_d = offs_in_d < H
 
@@ -594,12 +600,12 @@ def _silu_mul_mxfp4_quant_deep_gemm(
         dequant_scale_rounded = ds_e8m0_uint32.to(tl.float32, bitcast=True)
         quant_scale = 1.0 / dequant_scale_rounded
 
-        # Pack two adjacent uint8 E8M0 exponents into one uint16
-        # scale_e8m0: [NUM_GROUPS] uint32 (exponent byte in bits [7:0] after >> 23)
-        # Reshape to [NUM_SCALE_PAIRS, 2], split lo/hi, pack into uint16
-        scale_pairs = tl.reshape(ds_e8m0_uint32, [NUM_SCALE_PAIRS, 2])
-        lo_u32, hi_u32 = tl.split(scale_pairs)
-        scale_u16 = ((lo_u32 >> 23) | ((hi_u32 >> 23) << 8)).to(tl.uint16)
+        if FP32_SCALES:
+            scale = dequant_scale_rounded
+        else:
+            scale_pairs = tl.reshape(ds_e8m0_uint32, [NUM_SCALE_PAIRS, 2])
+            lo_u32, hi_u32 = tl.split(scale_pairs)
+            scale = ((lo_u32 >> 23) | ((hi_u32 >> 23) << 8)).to(tl.uint16)
 
         # Broadcast quant_scale and apply
         quant_scale_broadcast = tl.reshape(quant_scale, [NUM_GROUPS, 1])
@@ -633,16 +639,13 @@ def _silu_mul_mxfp4_quant_deep_gemm(
             packed,
             mask=offs_out_d < (H // 2),
         )
-        # Store uint16 scale pairs into [E, H//32//2, T] layout:
-        # base = expert_id * stride_ys_e + offs_scale_pairs * stride_ys_h
-        # token offset = token_index * stride_ys_t
         tl.store(
             y_s_ptr
             + expert_id * stride_ys_e
-            + offs_scale_pairs * stride_ys_h
+            + offs_scale * stride_ys_h
             + token_index * stride_ys_t,
-            scale_u16,
-            mask=offs_scale_pairs < (H // GROUP_SIZE // 2),
+            scale,
+            mask=offs_scale < H // GROUP_SIZE // (1 if FP32_SCALES else 2),
         )
 
 
@@ -667,27 +670,32 @@ def silu_mul_mxfp4_quant_masked(
         Tuple ``(y_q, y_s)`` where:
         * ``y_q``: Packed FP4 tensor, shape ``(E, T, H//2)``, dtype uint8.
           Two consecutive E2M1 values are packed into one uint8.
-        * ``y_s``: E8M0 scale tensor, shape ``(E, H//32//2, T)``, dtype uint16.
-          Two adjacent per-group uint8 E8M0 exponents are packed into one
-          uint16 (lo | (hi << 8)), stored in col-major [E, H//32//2, T] layout.
-          Call ``.permute(0, 2, 1)`` before passing to
-          fp4_m_grouped_gemm_nt_masked which expects ``[E, T, H//32//2]``.
+        * ``y_s``: V900 float32 scales [E, T, H//32] or legacy uint16
+          exponent pairs [E, H//64, T].
     """
     assert y.ndim == 3, "y must be (E, T, 2*H)"
     E, T, H2 = y.shape
     assert H2 % 2 == 0
     H = H2 // 2
-    assert H % (_MXFP4_BLOCK_SIZE * 2) == 0, f"H must be divisible by {_MXFP4_BLOCK_SIZE * 2} for uint16 packing, got {H}"
+    fp32_scales = is_v900()
+    assert H % (_MXFP4_BLOCK_SIZE if fp32_scales else _MXFP4_BLOCK_SIZE * 2) == 0
 
     tokens_per_expert = tokens_per_expert.to(device=y.device, dtype=torch.int32)
 
     y_q = torch.empty((E, T, H // 2), dtype=torch.uint8, device=y.device)
-    # Scale output: [E, H//32//2, T] uint16 (col-major: H//32//2 dim is contiguous over T)
-    y_s = torch.empty((E, H // _MXFP4_BLOCK_SIZE // 2, T), dtype=torch.uint16, device=y.device)
+    if fp32_scales:
+        y_s = torch.empty(
+            (E, T, H // _MXFP4_BLOCK_SIZE), dtype=torch.float32, device=y.device
+        )
+        stride_ys_e, stride_ys_t, stride_ys_h = y_s.stride()
+    else:
+        y_s = torch.empty(
+            (E, H // _MXFP4_BLOCK_SIZE // 2, T), dtype=torch.uint16, device=y.device
+        )
+        stride_ys_e, stride_ys_h, stride_ys_t = y_s.stride()
 
     stride_i_e, stride_i_t, stride_i_h = y.stride()
     stride_yq_e, stride_yq_t, stride_yq_h = y_q.stride()
-    stride_ys_e, stride_ys_h, stride_ys_t = y_s.stride()
 
     # Dynamic BLOCK_N: larger blocks for better memory throughput
     if H > 256:
@@ -724,6 +732,7 @@ def silu_mul_mxfp4_quant_masked(
         stride_ys_e,
         stride_ys_h,
         stride_ys_t,
+        FP32_SCALES=fp32_scales,
         BLOCK_N=BLOCK_N,
         NUM_STAGES=3,
         SWIGLU_LIMIT=swiglu_limit_val,
@@ -786,6 +795,15 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
+        if is_v900():
+            if weight_key is None and activation_key is None:
+                return supports_grouped_gemm("bf16", masked=True)
+            # V900 grouped FP8 needs one scale per 128 K elements.
+            return (
+                (weight_key, activation_key)
+                == (kFp8Static128BlockSym, kFp8Dynamic128Sym)
+                and supports_grouped_gemm("fp8", masked=True)
+            )
         SUPPORTED_W_A = [
             (None, None),
             (kFp8Static128BlockSym, kFp8Dynamic128Sym),
@@ -1033,7 +1051,7 @@ class PPUBatchedDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
         # MXFP4 (w4a4) requires sm90+ on PPU; disable on sm80
         if current_platform.is_device_capability((8, 0)):
             return False
-        return is_deep_gemm_supported()
+        return supports_grouped_gemm("mxfp4", masked=True)
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
@@ -1180,9 +1198,8 @@ class PPUBatchedDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
                 alpha=self.gemm1_alpha,
                 beta=self.gemm1_beta,
             )
-            # silu_mul_mxfp4_quant_masked outputs scale in [E, H//32//2, T] layout.
-            # fp4_m_grouped_gemm_nt_masked expects [E, T, H//32//2], so permute.
-            a2q_scale = a2q_scale.permute(0, 2, 1)
+            if not is_v900():
+                a2q_scale = a2q_scale.permute(0, 2, 1)
         else:
             # Fallback for SWIGLUSTEP / SWIGLUOAI: reshape (E,T,2H) -> (E*T, 2H),
             # apply 2D-only activation, reshape back, then quantise separately.

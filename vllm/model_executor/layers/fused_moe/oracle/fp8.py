@@ -95,6 +95,16 @@ def _get_priority_backends(
     def _move_to_front(backends: list[Fp8MoeBackend], backend: Fp8MoeBackend) -> None:
         backends.insert(0, backends.pop(backends.index(backend)))
 
+    if current_platform.is_ppu() and current_platform.is_device_capability(90):
+        # PPU also reports CUDA SM90. Only the PPU wrappers adapt the
+        # DeepGEMM API and choose the matching expert layout.
+        return [
+            Fp8MoeBackend.PPU_DEEPGEMM,
+            Fp8MoeBackend.BATCHED_PPU_DEEPGEMM,
+            Fp8MoeBackend.TRITON,
+            Fp8MoeBackend.BATCHED_TRITON,
+        ]
+
     # On Hopper for Block Fp8, prefer Triton for TP and FI CUTLASS for EP.
     if (
         current_platform.is_cuda()
@@ -305,10 +315,28 @@ def select_fp8_moe_backend(
                 return backend, k_cls
         raise ValueError(_make_log_unsupported(backend, reason))
 
+    def _select_available():
+        for backend in AVAILABLE_BACKENDS:
+            for k_cls in backend_to_kernel_cls(backend):
+                supported, reason = k_cls.is_supported_config(
+                    k_cls, config, weight_key, activation_key, activation_format
+                )
+                if supported:
+                    logger.info_once(_make_log_backend(backend))
+                    return backend, k_cls
+                logger.debug_once(_make_log_unsupported(backend, reason))
+        return None
+
     # Handle explicit moe_backend from user.
     runner_backend = config.moe_backend
     if runner_backend != "auto":
         requested_backend = map_fp8_backend(runner_backend)
+        if (
+            requested_backend == Fp8MoeBackend.DEEPGEMM
+            and current_platform.is_ppu()
+            and current_platform.is_device_capability(90)
+        ):
+            requested_backend = Fp8MoeBackend.PPU_DEEPGEMM
         # For batched activation format, use batched variants if available.
         if activation_format == mk.FusedMoEActivationFormat.BatchedExperts:
             if requested_backend == Fp8MoeBackend.DEEPGEMM:
@@ -335,6 +363,20 @@ def select_fp8_moe_backend(
         return _return_or_raise(
             requested_backend, config, weight_key, activation_key, activation_format
         )
+
+    if current_platform.is_ppu() and current_platform.is_device_capability(90):
+        if (
+            not envs.VLLM_USE_DEEP_GEMM
+            or not envs.VLLM_MOE_USE_DEEP_GEMM
+            or envs.VLLM_PPU_MOE_BACKEND not in (None, "deepgemm")
+        ):
+            AVAILABLE_BACKENDS = [
+                Fp8MoeBackend.TRITON,
+                Fp8MoeBackend.BATCHED_TRITON,
+            ]
+        if selected := _select_available():
+            return selected
+        raise NotImplementedError("No V900 FP8 MoE backend supports the configuration.")
 
     # Handle explicit FlashInfer FP8 configuration.
     if envs.is_set("VLLM_USE_FLASHINFER_MOE_FP8"):
@@ -435,21 +477,8 @@ def select_fp8_moe_backend(
         AVAILABLE_BACKENDS.remove(Fp8MoeBackend.VLLM_CUTLASS)
         AVAILABLE_BACKENDS.remove(Fp8MoeBackend.BATCHED_VLLM_CUTLASS)
 
-    # Select kernels in order of backend.
-    for backend in AVAILABLE_BACKENDS:
-        for k_cls in backend_to_kernel_cls(backend):
-            supported, reason = k_cls.is_supported_config(
-                k_cls,
-                config,
-                weight_key,
-                activation_key,
-                activation_format,
-            )
-            if supported:
-                logger.info_once(_make_log_backend(backend))
-                return backend, k_cls
-            else:
-                logger.debug_once(_make_log_unsupported(backend, reason))
+    if selected := _select_available():
+        return selected
 
     # TODO(rob): per discussion with TPU team, we need a way to register
     # MoE backends by OOT plugins, rather than having an explicit list

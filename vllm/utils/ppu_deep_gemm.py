@@ -33,6 +33,8 @@ CANDIDATE_Ms = [1, 2, 4, 8] + list(range(16, MAX_DECODE_BS, 16))
 
 @functools.cache
 def get_deep_gemm_best_configs():
+    if is_v900():
+        return None
     config_dir = os.path.join(
         os.path.dirname(os.path.realpath(__file__)), "ppu_deepgemm_configs"
     )
@@ -191,7 +193,9 @@ def _missing(*_: Any, **__: Any) -> NoReturn:
         "update the `deep_gemm` to a newer version."
     )
 
-# dense gemm and gourp gemm
+# Dense and grouped GEMM
+_bf16_gemm_nt_impl: Callable[..., Any] | None = None
+_fp8_compact = False
 _fp8_gemm_nt_impl: Callable[..., Any] | None = None
 _fp8_einsum_impl: Callable[..., Any] | None = None
 _fp8_grouped_nopad_impl: Callable[..., Any] | None = None
@@ -223,6 +227,7 @@ _set_compile_mode_impl: Callable[..., Any] | None = None
 _get_compile_mode_impl: Callable[..., Any] | None = None
 
 
+@functools.cache
 def _lazy_init() -> None:
     """Import deep_gemm and resolve symbols on first use."""
 
@@ -241,33 +246,7 @@ def _lazy_init() -> None:
     global _get_mn_major_tma_aligned_tensor_impl
     global _get_mk_alignment_for_contiguous_layout_impl
     global _transform_sf_into_required_layout_impl
-
-    # fast path
-    if (
-        _fp8_gemm_nt_impl is not None
-        or _fp8_einsum_impl is not None
-        or _grouped_masked_impl is not None
-        or _fp8_grouped_nopad_impl is not None
-        or _int8_gemm_nt_impl is not None
-        or _int8_einsum_impl is not None
-        or _int8_grouped_nopad_impl is not None
-        or _int8_grouped_masked_impl is not None
-        or _bf16_grouped_nopad_impl is not None
-        or _bf16_grouped_masked_impl is not None
-        or _fp4_grouped_nopad_impl is not None
-        or _fp4_grouped_masked_impl is not None
-        or _fp8_mqa_logits_impl is not None
-        or _fp8_paged_mqa_logits_impl is not None
-        or _int8_mqa_logits_impl is not None
-        or _int8_paged_mqa_logits_impl is not None
-        or _fp8_fp4_mqa_logits_impl is not None
-        or _fp8_fp4_paged_mqa_logits_impl is not None
-        or _get_paged_mqa_logits_metadata_impl is not None
-        or _tf32_hc_prenorm_gemm_impl is not None
-        or _get_mk_alignment_for_contiguous_layout_impl is not None
-        or _transform_sf_into_required_layout_impl is not None
-    ):
-        return
+    global _bf16_gemm_nt_impl, _fp8_compact
 
     if not has_deep_gemm():
         return
@@ -279,7 +258,15 @@ def _lazy_init() -> None:
             envs.VLLM_CACHE_ROOT, "deep_gemm"
         )
 
-    _dg = importlib.import_module("deep_gemm")
+    try:
+        _dg = importlib.import_module("deep_gemm")
+    except ImportError as exc:
+        # has_deep_gemm() also sees the bundled NVIDIA package. Its API
+        # cannot substitute for the V900 runtime.
+        if not is_v900():
+            raise
+        logger.warning_once("V900 DeepGEMM is unavailable: %s", str(exc))
+        return
 
     _fp8_gemm_nt_impl = getattr(_dg, "gemm_fp8_fp8_bf16_nt", None)
     _fp8_einsum_impl = getattr(_dg, "fp8_einsum", None)
@@ -326,7 +313,68 @@ def _lazy_init() -> None:
     )
     _get_compile_mode_impl = getattr(_dg, "get_compile_mode", None)
     _set_compile_mode_impl = getattr(_dg, "set_compile_mode", None)
+    _bf16_gemm_nt_impl = getattr(_dg, "bf16_gemm_nt", None)
+    if is_v900():
+        # CUDA-compatible packages export the combined fp8_fp4 API. On newer
+        # builds the unprefixed dense/masked aliases can be legacy-only.
+        renamed = callable(getattr(_dg, "ppu0017_fp8_gemm_nt", None))
+        if renamed:
+            _fp8_gemm_nt_impl = _dg.ppu0017_fp8_gemm_nt
+            _grouped_masked_impl = getattr(
+                _dg, "ppu0017_fp8_m_grouped_gemm_nt_masked", None
+            )
+            _fp4_grouped_masked_impl = getattr(
+                _dg, "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked", None
+            )
+            _bf16_grouped_masked_impl = getattr(
+                _dg, "ppu0017_m_grouped_bf16_gemm_nt_masked", None
+            )
+        else:
+            _fp8_gemm_nt_impl = getattr(_dg, "fp8_fp4_gemm_nt", None) or getattr(
+                _dg, "fp8_gemm_nt", None
+            )
+            _fp4_grouped_masked_impl = getattr(
+                _dg, "m_grouped_fp8_fp4_gemm_nt_masked", None
+            )
+            _grouped_masked_impl = _fp4_grouped_masked_impl or getattr(
+                _dg, "fp8_m_grouped_gemm_nt_masked", None
+            )
+            _bf16_grouped_masked_impl = getattr(
+                _dg, "m_grouped_bf16_gemm_nt_masked", None
+            )
+
+        _fp4_grouped_nopad_impl = getattr(
+            _dg, "m_grouped_fp8_fp4_gemm_nt_contiguous", None
+        )
+        _fp8_grouped_nopad_impl = _fp4_grouped_nopad_impl
+        if not renamed and _fp8_grouped_nopad_impl is None:
+            # 2.6 compact FP8 takes raw counts and a host-side expected M.
+            _fp8_grouped_nopad_impl = getattr(_dg, "m_grouped_fp8_gemm_nt_nopad", None)
+            _fp8_compact = callable(_fp8_grouped_nopad_impl)
+        _bf16_grouped_nopad_impl = getattr(
+            _dg, "m_grouped_bf16_gemm_nt_contiguous", None
+        )
+        _int8_grouped_nopad_impl = _int8_grouped_masked_impl = None
+    elif _bf16_gemm_nt_impl is None:
+        _bf16_gemm_nt_impl = getattr(_dg, "gemm_bf16_bf16_bf16_nt", None)
     DeepGemmQuantScaleFMT.init_oracle_cache()
+
+
+def supports_grouped_gemm(dtype: str, *, masked: bool) -> bool:
+    """Check the entry used by the selected expert and activation layout."""
+    if not is_deep_gemm_supported():
+        return False
+    if not is_v900():
+        return True
+    _lazy_init()
+    if dtype == "fp8" and not callable(_transform_sf_into_required_layout_impl):
+        return False
+    entries = {
+        "bf16": (_bf16_grouped_nopad_impl, _bf16_grouped_masked_impl),
+        "fp8": (_fp8_grouped_nopad_impl, _grouped_masked_impl),
+        "mxfp4": (_fp4_grouped_nopad_impl, _fp4_grouped_masked_impl),
+    }
+    return callable(entries[dtype][int(masked)])
 
 
 def get_num_sms() -> int:
@@ -348,6 +396,20 @@ def get_mk_alignment_for_contiguous_layout(
         block = 128
     else:
         block = 1
+    if is_v900():
+        _lazy_init()
+        if not (is_blockwise and not is_mxfp4 and _fp8_compact):
+            # M is a scheduler tile size. K is the storage unit (16 packed
+            # bytes for MXFP4), independent of M.
+            get_alignment = _get_mk_alignment_for_contiguous_layout_impl
+            alignment = get_alignment() if callable(get_alignment) else 128
+            if (
+                type(alignment) is not int
+                or alignment <= 0
+                or alignment & (alignment - 1)
+            ):
+                raise ValueError(f"Invalid DeepGEMM M alignment: {alignment}")
+            return [alignment, block]
     return [1, block]
 
 
@@ -363,28 +425,135 @@ def fp8_gemm_nt(*args, **kwargs):
     _lazy_init()
     if _fp8_gemm_nt_impl is None:
         return _missing(*args, **kwargs)
+    if is_v900():
+        kwargs.setdefault("disable_ue8m0_cast", True)
     return _fp8_gemm_nt_impl(*args, **kwargs)
 
 
-def m_grouped_fp8_gemm_nt_nopad(*args, **kwargs):
+def m_grouped_fp8_gemm_nt_nopad(a, b, out, rows, counts=None, **kwargs):
     _lazy_init()
     if _fp8_grouped_nopad_impl is None:
-        return _missing(*args, **kwargs)
-    return _fp8_grouped_nopad_impl(*args, **kwargs)
+        return _missing()
+    if is_v900():
+        kwargs.setdefault("disable_ue8m0_cast", True)
+        if _fp8_compact:
+            if counts is None:
+                raise ValueError("Compact FP8 GEMM requires per-expert token counts")
+            a = (a[0], a[1].contiguous())
+            expected_m = max(1, cdiv(out.shape[0], b[0].shape[0]))
+            return _fp8_grouped_nopad_impl(a, b, out, counts, expected_m, **kwargs)
+        return _fp8_grouped_nopad_impl(a, b, out, rows, **kwargs)
+    if counts is None:
+        return _fp8_grouped_nopad_impl(a, b, out, rows, **kwargs)
+    return _fp8_grouped_nopad_impl(a, b, out, rows, counts, **kwargs)
 
 
 def fp8_m_grouped_gemm_nt_masked(*args, **kwargs):
     _lazy_init()
     if _grouped_masked_impl is None:
         return _missing(*args, **kwargs)
+    if is_v900():
+        kwargs.setdefault("disable_ue8m0_cast", True)
     return _grouped_masked_impl(*args, **kwargs)
+
+
+def supports_int8_dense() -> bool:
+    _lazy_init()
+    return callable(_int8_gemm_nt_impl)
 
 
 def int8_gemm_nt(*args, **kwargs):
     _lazy_init()
     if _int8_gemm_nt_impl is None:
         return _missing(*args, **kwargs)
+    if is_v900() and kwargs.get("configs") is None:
+        kwargs.pop("configs", None)
     return _int8_gemm_nt_impl(*args, **kwargs)
+
+
+def bf16_gemm_nt(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor):
+    _lazy_init()
+    if _bf16_gemm_nt_impl is None:
+        return _missing()
+    return _bf16_gemm_nt_impl(_tma_aligned(a), _tma_aligned(b), out)
+
+
+@functools.cache
+def is_v900() -> bool:
+    return current_platform.is_ppu() and current_platform.is_device_capability(90)
+
+
+def bf16_dense_deepgemm_enabled() -> bool:
+    """Whether unquantized BF16 dense GEMMs may run on DeepGEMM.
+
+    ``VLLM_PPU_DENSE_BACKEND`` is the same selector the FP8 dense kernels use:
+    ``deepgemm`` forces the backend on, any other explicit value opts out. When
+    it is unset, V900 defaults to DeepGEMM while PPU 1.5 stays opt-in.
+    """
+    dense_backend = envs.VLLM_PPU_DENSE_BACKEND
+    if dense_backend and dense_backend != "deepgemm":
+        return False
+    return is_v900() or (
+        current_platform.is_ppu()
+        and current_platform.is_device_capability(89)
+        and dense_backend == "deepgemm"
+    )
+
+
+def bf16_dense_deepgemm_available() -> bool:
+    if not bf16_dense_deepgemm_enabled():
+        return False
+    if not is_deep_gemm_supported():
+        return False
+    _lazy_init()
+    return callable(_bf16_gemm_nt_impl)
+
+
+def bf16_dense_deepgemm_weight_ok(weight: torch.Tensor) -> bool:
+    if weight.dtype != torch.bfloat16 or weight.dim() != 2:
+        return False
+    if weight.shape[0] <= 0 or weight.shape[1] <= 0:
+        return False
+    if not (weight.is_cuda and weight.is_contiguous()):
+        return False
+    if current_platform.is_device_capability(89):
+        # The 1.5 NT kernel tiles N in pairs and rejects an odd N at JIT time.
+        return weight.shape[0] % 2 == 0
+    return True
+
+
+# DeepGEMM's TMA descriptors require a 16-byte-aligned base address; an
+# unaligned operand surfaces as a bare driver error instead of a clean raise.
+_TMA_ADDR_ALIGNMENT_BYTES = 16
+
+
+def _tma_aligned(tensor: torch.Tensor) -> torch.Tensor:
+    if tensor.data_ptr() % _TMA_ADDR_ALIGNMENT_BYTES == 0:
+        return tensor
+    return tensor.clone()
+
+
+def bf16_dense_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """BF16 dense linear via DeepGEMM's NT kernel (K-major operands only).
+
+    The layer selects eligible weights before graph capture.
+    """
+    original_shape = x.shape
+    x_2d = x.reshape(-1, original_shape[-1])
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    m, n = x_2d.shape[0], weight.shape[0]
+    output = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    if m != 0:
+        bf16_gemm_nt(x_2d, weight, output)
+    if bias is not None:
+        output = output + bias
+    return output.view(*original_shape[:-1], n)
+
 
 def fp8_einsum(*args, **kwargs):
     _lazy_init()
@@ -417,13 +586,64 @@ def m_grouped_bf16_gemm_nt_nopad(*args, **kwargs):
     _lazy_init()
     if _bf16_grouped_nopad_impl is None:
         return _missing(*args, **kwargs)
+    if is_v900():
+        return _bf16_grouped_nopad_impl(*args[:4], **kwargs)
     return _bf16_grouped_nopad_impl(*args, **kwargs)
+
+
+def preprocess_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
+    """Convert checkpoint E8M0 weights once, before graph capture."""
+    _lazy_init()
+    if not is_v900():
+        return importlib.import_module("deep_gemm").preprocess_mxfp4_scales(scales)
+
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        _upcast_e8m0_to_fp32,
+    )
+
+    sf = _upcast_e8m0_to_fp32(scales.contiguous())
+    if callable(_transform_sf_into_required_layout_impl):
+        groups, n, blocks = sf.shape
+        return transform_sf_into_required_layout(
+            sf, n, blocks * 32, (1, 32), num_groups=groups
+        )
+    return sf
+
+
+def _v900_grouped_fp4(impl, a, b, bias, out, rows, expected_m=None, **kwargs):
+    # The CUDA API tags two packed E2M1 values as int8 and packs FP32
+    # granularity-32 scales internally. Counts only belong to the masked API.
+    a_scale = a[1]
+    if a_scale.dtype in (torch.uint8, torch.uint16):
+        # DeepEP low-latency dispatch supplies E8M0 bytes or pairs
+        # directly, bypassing downcast_to_mxfp4.
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+            _upcast_e8m0_to_fp32,
+        )
+
+        a_scale = _upcast_e8m0_to_fp32(a_scale.contiguous().view(torch.uint8))
+    a = (a[0].view(torch.int8), a_scale)
+    b = (b[0].view(torch.int8), b[1])
+    kwargs.setdefault("disable_ue8m0_cast", False)
+    kwargs.setdefault("recipe_a", (1, 32))
+    kwargs.setdefault("recipe_b", (1, 32))
+    if expected_m is None:
+        impl(a, b, out, rows, **kwargs)
+        if bias is not None and bias.numel():
+            # Padding rows carry -1 and are discarded by unpermute.
+            out.add_(bias[rows.clamp_min(0)].to(out.dtype))
+    else:
+        impl(a, b, out, rows, expected_m, **kwargs)
+        if bias is not None and bias.numel():
+            out.add_(bias.unsqueeze(1).to(out.dtype))
 
 
 def m_grouped_fp4_gemm_nt_nopad(*args, **kwargs):
     _lazy_init()
     if _fp4_grouped_nopad_impl is None:
         return _missing(*args, **kwargs)
+    if is_v900():
+        return _v900_grouped_fp4(_fp4_grouped_nopad_impl, *args[:5], **kwargs)
     return _fp4_grouped_nopad_impl(*args, **kwargs)
 
 
@@ -431,6 +651,8 @@ def fp4_m_grouped_gemm_nt_masked(*args, **kwargs):
     _lazy_init()
     if _fp4_grouped_masked_impl is None:
         return _missing(*args, **kwargs)
+    if is_v900():
+        return _v900_grouped_fp4(_fp4_grouped_masked_impl, *args, **kwargs)
     return _fp4_grouped_masked_impl(*args, **kwargs)
 
 
@@ -565,7 +787,10 @@ def fp8_fp4_mqa_logits(
 
 
 def get_paged_mqa_logits_metadata(
-    context_lens: torch.Tensor, block_size: int, num_sms: int, metadata_extra: tuple | None
+    context_lens: torch.Tensor,
+    block_size: int,
+    num_sms: int,
+    metadata_extra: tuple | None = None,
 ) -> torch.Tensor:
     """Build scheduling metadata for paged MQA logits.
 
@@ -766,8 +991,14 @@ def tf32_hc_prenorm_gemm(
     )
 
 
+def _has_compile_mode() -> bool:
+    return callable(_get_compile_mode_impl) and callable(_set_compile_mode_impl)
+
+
 def get_compile_mode(*args, **kwargs):
     _lazy_init()
+    if is_v900() and not _has_compile_mode():
+        return None
     if _get_compile_mode_impl is None:
         return _missing(*args, **kwargs)
     return _get_compile_mode_impl(*args, **kwargs)
@@ -775,6 +1006,8 @@ def get_compile_mode(*args, **kwargs):
 
 def set_compile_mode(*args, **kwargs):
     _lazy_init()
+    if is_v900() and not _has_compile_mode():
+        return None
     if _set_compile_mode_impl is None:
         return _missing(*args, **kwargs)
     return _set_compile_mode_impl(*args, **kwargs)
@@ -845,6 +1078,13 @@ def should_use_deepgemm_for_fp8_linear(
         and envs.VLLM_PPU_DENSE_BACKEND != "deepgemm"):
         return False
 
+    if is_v900():
+        _lazy_init()
+        if not (
+            callable(_fp8_gemm_nt_impl)
+            and callable(_transform_sf_into_required_layout_impl)
+        ):
+            return False
     if supports_deep_gemm is None:
         supports_deep_gemm = is_deep_gemm_supported()
 
@@ -991,6 +1231,14 @@ __all__ = [
     "int8_gemm_nt",
     "m_grouped_int8_gemm_nt_nopad",
     "int8_m_grouped_gemm_nt_masked",
+    "is_v900",
+    "supports_grouped_gemm",
+    "supports_int8_dense",
+    "bf16_gemm_nt",
+    "bf16_dense_linear",
+    "bf16_dense_deepgemm_available",
+    "bf16_dense_deepgemm_weight_ok",
+    "preprocess_mxfp4_scales",
     "m_grouped_bf16_gemm_nt_nopad",
     "bf16_m_grouped_gemm_nt_masked",
     "m_grouped_fp4_gemm_nt_nopad",

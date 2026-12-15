@@ -57,11 +57,8 @@ if has_triton_kernels():
         )
 
 if current_platform.is_ppu():
-    try:
-        # necessary call for PPU mxfp4 deepgemm usage
-        from deep_gemm import preprocess_mxfp4_scales
-    except ImportError as e:
-        logger.warning(f"Import deepgemm error for running mxfp4 on PPU! {e}")
+    from vllm.utils.ppu_deep_gemm import preprocess_mxfp4_scales
+
 
 class Mxfp4MoeBackend(Enum):
     NONE = "None"

@@ -98,8 +98,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 f"DeepseekV4 FlashMLA does not support {num_heads} heads "
                 "(FP8 decode kernel requires h_q in {64, 128})."
             )
-        if current_platform.is_ppu():
-            # PPU FlashMLA supports arbitrary head counts; no padding needed.
+        if current_platform.is_ppu() and not current_platform.is_device_capability(90):
+            # Earlier PPUs support arbitrary head counts without padding.
             return num_heads
         return 64 if num_heads <= 64 else 128
 

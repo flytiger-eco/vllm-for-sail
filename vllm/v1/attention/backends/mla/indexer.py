@@ -666,14 +666,23 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             scheduler_metadata = None
             n = self.scheduler_metadata_buffer.shape[0]
             if current_platform.is_ppu() and has_deep_gemm():
-                scheduler_metadata = get_paged_mqa_logits_metadata(
-                    seq_lens,
-                    self.kv_cache_spec.storage_block_size,
-                    self.num_sms,
-                    metadata_extra,
-                )
+                if current_platform.is_device_capability(90):
+                    # The V900 scheduler needs at least one nonempty page.
+                    # Keep the sentinel local to scheduling, without a host sync.
+                    lengths = seq_lens.clone()
+                    lengths[:1].masked_fill_(~seq_lens.any(), 4)
+                    scheduler_metadata = get_paged_mqa_logits_metadata(
+                        lengths, self.kv_cache_spec.storage_block_size, self.num_sms
+                    )
+                else:
+                    scheduler_metadata = get_paged_mqa_logits_metadata(
+                        seq_lens,
+                        self.kv_cache_spec.storage_block_size,
+                        self.num_sms,
+                        metadata_extra,
+                    )
                 n = scheduler_metadata.shape[0]
-                self.scheduler_metadata_buffer[:n] = scheduler_metadata        
+                self.scheduler_metadata_buffer[:n] = scheduler_metadata
             # DeepGEMM is required for the paged MQA logits on CUDA devices
             elif current_platform.is_cuda() and has_deep_gemm():
                 self.scheduler_metadata_buffer[:] = get_paged_mqa_logits_metadata(
