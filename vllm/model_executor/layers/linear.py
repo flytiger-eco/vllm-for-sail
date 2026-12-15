@@ -27,6 +27,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.model_executor.layers.utils import (
     dispatch_unquantized_gemm,
+    select_ppu_unquantized_gemm,
 )
 from vllm.model_executor.parameter import (
     BasevLLMParameter,
@@ -221,6 +222,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
             from vllm.model_executor.layers.utils import dispatch_cpu_unquantized_gemm
 
             dispatch_cpu_unquantized_gemm(layer, remove_weight=True)
+        else:
+            select_ppu_unquantized_gemm(layer)
 
     def apply(
         self,
