@@ -29,6 +29,8 @@ from vllm.utils.ppu_deep_gemm import (
     get_deep_gemm_config,
     int8_gemm_nt,
     is_deep_gemm_supported,
+    is_ppu_17,
+    supports_int8_dense,
     fp8_gemm_nt,
     should_use_deepgemm_for_fp8_linear,
 )
@@ -188,8 +190,14 @@ class PPUInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
         # check deepgemm
         if (
             is_deep_gemm_supported()
-            and (not envs.VLLM_PPU_DENSE_BACKEND
-                 or envs.VLLM_PPU_DENSE_BACKEND == "deep_gemm")
+            and (
+                not is_ppu_17()
+                or (self.config.input_symmetric and supports_int8_dense())
+            )
+            and (
+                not envs.VLLM_PPU_DENSE_BACKEND
+                or envs.VLLM_PPU_DENSE_BACKEND == "deepgemm"
+            )
         ):
             self.use_deepgemm_int8_gemm = True
 
@@ -314,6 +322,18 @@ class PPUInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
             # Currently, static is always per-tensor and dynamic is per-token
             static = i_zp is not None
             azp = None if static else x_zp
+            if is_ppu_17():
+                # Apply the zero-point correction before rescaling. For
+                # static inputs the correction already includes the zero point.
+                correction = azp_adj.float()
+                if azp is not None:
+                    correction = correction * azp.float().reshape(-1, 1)
+                acc = torch.mm(x_q.float(), w_q.float()) - correction
+                acc *= x_s.float().reshape(-1, 1)
+                acc *= w_s.float().reshape(1, -1)
+                if bias is not None:
+                    acc += bias.float()
+                return acc.to(x.dtype).view(*original_shape[:-1], acc.shape[-1])
             out = ops.cutlass_scaled_mm_azp(
                 x_q,
                 w_q,
@@ -356,6 +376,8 @@ class PPUDeepGemmFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
             return False, "DeepGEMM is only supported on ppu platform"
         if current_platform.is_device_capability((8, 0)):
             return False, "FP8 DeepGEMM is not supported on SM80 devices."
+        if is_ppu_17():
+            return False, "V900 DeepGEMM requires blockwise FP8 scales."
         if not is_deep_gemm_supported():
             return False, "DeepGEMM library is not available."
         return True, None
@@ -428,10 +450,20 @@ class PPUCutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         bias: torch.Tensor | None,
         output_shape: list,
     ) -> torch.Tensor:
-        # Fused GEMM_DQ
-        output = ops.cutlass_scaled_mm(
-            A, B, out_dtype=out_dtype, scale_a=As, scale_b=Bs, bias=bias
-        )
+        if is_ppu_17():
+            from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (  # noqa: E501
+                triton_scaled_mm,
+            )
+
+            if A.shape[0] == 0:
+                return A.new_empty(output_shape, dtype=out_dtype)
+            output = triton_scaled_mm(
+                A, B, As.reshape(-1, 1), Bs.reshape(-1, 1), out_dtype, bias
+            )
+        else:
+            output = ops.cutlass_scaled_mm(
+                A, B, out_dtype=out_dtype, scale_a=As, scale_b=Bs, bias=bias
+            )
         return output.view(*output_shape)
 
 
@@ -478,6 +510,10 @@ class PPUCutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         Bs: torch.Tensor,
     ) -> torch.Tensor:
         out_dtype = self.config.out_dtype
+        if is_ppu_17():
+            return torch.ops.vllm.w8a8_triton_block_scaled_mm_func(
+                A, B, As, Bs, list(self.weight_group_shape), out_dtype
+            )
 
         return ops.cutlass_scaled_mm(
             A,
@@ -509,7 +545,7 @@ class PPUDeepGemmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         if current_platform.is_device_capability((8, 0)):
             return False, "FP8 DeepGEMM is not supported on SM80 devices."
         if not is_deep_gemm_supported():
-            return False, "Currently, only sm89 PPU are supported."
+            return False, "DeepGEMM library is not available."
         return True, None
 
     @classmethod

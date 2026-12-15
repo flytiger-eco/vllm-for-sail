@@ -39,6 +39,7 @@ class ScaleFormat(Enum):
     """
     UINT8_ROW_MAJOR = 0
     UINT16_COL_MAJOR = 1
+    FLOAT32_ROW_MAJOR = 2
 
 
 MXFP_BLOCK_SIZE: tl.constexpr = tl.constexpr(32)
@@ -353,7 +354,7 @@ def downcast_to_mxfp4(
     src_tensor: torch.Tensor,
     axis: int,
     DEQUANT_SCALE_ROUNDING_MODE: DequantScaleRoundingMode = DequantScaleRoundingMode.ROUND_UP,
-    scale_format: ScaleFormat = ScaleFormat.UINT16_COL_MAJOR,
+    scale_format: ScaleFormat | None = None,
 ):
     """Convert src tensor to MXFP4 (packed e2m1 uint8) with E8M0 scales.
 
@@ -363,7 +364,10 @@ def downcast_to_mxfp4(
         DEQUANT_SCALE_ROUNDING_MODE: ROUND_UP (default) or ROUND_DOWN.
         scale_format: Controls the dtype and memory layout of the returned scale.
 
-            ScaleFormat.UINT16_COL_MAJOR (default):
+            ScaleFormat.FLOAT32_ROW_MAJOR (default on V900):
+                One float32 power of two per 32 values, in row-major order.
+
+            ScaleFormat.UINT16_COL_MAJOR (default on earlier PPUs):
                 dtype  : torch.uint16
                 shape  : src_tensor.shape with quant axis replaced by S_groups // 2
                 layout : col-major — physical [S_groups//2, N] contiguous,
@@ -398,6 +402,15 @@ def downcast_to_mxfp4(
     out_shape = src_tensor.shape[:-1] + (L // 2,)
     out_quant_tensor = src_tensor.new_empty(out_shape, dtype=out_quant_type)
 
+    if scale_format is None:
+        from vllm.utils.ppu_deep_gemm import is_ppu_17
+
+        scale_format = (
+            ScaleFormat.FLOAT32_ROW_MAJOR
+            if is_ppu_17()
+            else ScaleFormat.UINT16_COL_MAJOR
+        )
+
     if scale_format == ScaleFormat.UINT16_COL_MAJOR:
         out_quant_tensor, out_scale = _downcast_to_mxfp4_u16_wrapper(
             src_tensor, out_quant_tensor, L, DEQUANT_SCALE_ROUNDING_MODE
@@ -409,6 +422,12 @@ def downcast_to_mxfp4(
 
     out_quant_tensor = out_quant_tensor.transpose(axis, ndim - 1)
     out_scale = out_scale.transpose(axis, ndim - 1)
+    if scale_format == ScaleFormat.FLOAT32_ROW_MAJOR:
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+            _upcast_e8m0_to_fp32,
+        )
+
+        out_scale = _upcast_e8m0_to_fp32(out_scale.contiguous())
     return out_quant_tensor, out_scale
 
 
