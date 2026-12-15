@@ -3,7 +3,7 @@
 # docker build --platform linux/amd64 -f docker/Dockerfile.ppu -t vllm:ppu .
 # docker build --platform linux/amd64 -f docker/Dockerfile.ppu --build-arg VLLM_INSTALL_MODE=packages -t vllm:ppu-packages .
 # docker build --platform linux/amd64 -f docker/Dockerfile.ppu --target framework -t vllm:ppu-dev .
-ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-cuda13.0-py312-20261103
+ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:2.13.0-ubuntu24.04-cuda13.0-py312-v2.2.2
 ARG PPU_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
 ARG PIP_DEFAULT_INDEX=https://pypi.org/simple
 ARG UBUNTU_MIRROR
