@@ -27,14 +27,15 @@ ARG PPU_PACKAGES="\
     cuda-bindings==13.0.0+v0.1.0.ppu2.2.0 \
     cuda-python==13.0.0+v0.1.0.ppu2.2.0 \
     deep_ep==2.2.2+v0.1.0.ppu2.2.1 \
-    https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-14-1641/deep_gemm-1.1.0.dev371+v1.1.0.ppu2.2.1.g1769bb1e-cp312-cp312-linux_x86_64.whl \
+    deep_gemm==1.1.0+v1.2.0.ppu2.2.2 \
     deep_select==1.0.1+v1.0.1.ppu2.2.1 \
     flash_attn==2.8.2+v1.0.0.ppu2.2.1 \
     flash_attn_3==3.0.0+v1.0.0.ppu2.2.1 \
     flash_mla==2.1.0+v1.1.0.ppu2.2.1 \
     mooncake==0.3.12.post1+v0.1.0.ppu2.2.0 \
-    https://download.t-head.cn/artifactory/github_generic/nightly/t-head/MSA-for-sail/main%2B34caf0f.ppu2.2.1/msa_for_sail-0.1.1.dev3%2B34caf0f.hggcrt3.ubuntu2404.sdk2.2.1-py3-none-any.whl \
-    https://download.t-head.cn/artifactory/pypi_tmp/2026-12-12-1712/pla-1.2.0-cp312-cp312-linux_x86_64.whl \
+    msa-for-sail==0.1.1+v0.1.2.ppu2.2.2 \
+    numba==0.68.0+v0.1.0.ppu2.2.2 \
+    pla==1.2.0+ppu2.2.2 \
     sailify==1.0.0+ppu2.2.1 \
     tilelang==0.1.12+v0.1.0.ppu2.2.1 \
     torchaudio==2.11.0+v0.1.0.ppu2.2.0 \
@@ -301,8 +302,9 @@ pins.update({
     # vLLM 0.34 requires huggingface-hub>=2.0; transformers<5.18 caps it at <2.0.
     "transformers": "5.19.0",
     "numpy": "2.5.5",
-    "numba": "0.66.0+v0.1.0.ppu2.2.0",
-    "llvmlite": "0.48.0",
+    "scipy": "1.18.1",
+    "mistral-common": "1.13.1",
+    "llvmlite": "0.50.0",
     "pytest": "9.1.0",
     "pytest-cov": "7.1.0",
     "coverage": "7.17.5",
@@ -315,10 +317,12 @@ Path("ppu-constraints.txt").write_text("".join(f"{n}=={v}\n" for n, v in sorted(
 Path("ppu-requirements.txt").write_text("\n".join(sorted(pins)) + "\n")
 # Source dependency pins may lag the SDK wheels already installed above.
 Path("runtime-overrides.txt").write_text(
-    "numpy==2.5.5\n"
-    "numba==0.66.0+v0.1.0.ppu2.2.0\n"
+    # mistral-common 1.13.1 caps NumPy on Python 3.12.
+    f"numpy=={pins['numpy']}\n"
+    # Use the exact SAIL version from the installed PPU wheel.
+    f"numba=={pins['numba']}\n"
     # Exclude SDK-suffixed wrapper versions from the plain llvmlite release pin.
-    "llvmlite===0.48.0\n"
+    f"llvmlite==={pins['llvmlite']}\n"
     "apache-tvm-ffi==0.1.11\n"
     f"deep-gemm=={version('deep-gemm')}\n"
     f"deep-select=={version('deep-select')}\n"
@@ -349,8 +353,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && uv pip install --python .venv/bin/python --no-deps \
         /tmp/wheels/vllm/vllm-*.whl \
         /tmp/wheels/vllm/vllm_sail-*.whl \
-    && uv pip install --python .venv/bin/python --index-url "${PIP_DEFAULT_INDEX}" \
-        --no-deps numpy==2.5.5 \
     && uv pip install --python .venv/bin/python --index-url "${PPU_PIP_INDEX}" \
         --no-deps ml-dtypes==0.6.0 \
     && rm -rf /tmp/wheels
@@ -369,6 +371,9 @@ for spec in requires("scipy") or []:
     if requirement.marker and not requirement.marker.evaluate({"extra": ""}):
         continue
     assert requirement.specifier.contains(version("numpy"), prereleases=True), (spec, version("numpy"))
+# Verify binary compatibility with the SDK NumPy version.
+import numba
+import scipy.linalg
 print("numpy:", version("numpy"), "scipy:", version("scipy"))
 for group in ("vllm.platform_plugins", "vllm.general_plugins"):
     assert any(ep.name == "ppu" and ep.value.startswith("vllm_sail:")
@@ -408,11 +413,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --python .venv/bin/python -c ppu-constraints.txt \
         --overrides runtime-overrides.txt \
         pytest-asyncio pytest-xdist py-spy \
-    && uv pip install --python .venv/bin/python --index-url "${PIP_DEFAULT_INDEX}" \
-        --no-deps numpy==2.5.5 \
     && uv pip install --python .venv/bin/python --index-url "${PPU_PIP_INDEX}" \
         --no-deps ml-dtypes==0.6.0 \
-    && .venv/bin/python -c 'from importlib.metadata import version; assert version("numpy") == "2.5.5"; assert version("ml-dtypes") == "0.6.0"' \
+    && .venv/bin/python -c 'from importlib.metadata import version; assert version("numpy") == "2.5.5"; assert version("mistral-common") == "1.13.1"; assert version("ml-dtypes") == "0.6.0"' \
     && pre-commit --version
 
 WORKDIR /workspace
