@@ -4,6 +4,7 @@ self-hosted-runner:
   labels:
     - vllm-runners
     - k8s-runner-group-cpu-flytiger
+    - x86-ubuntu2404-8-32
     # Not yet in actionlint's known-label set.
     - macos-26
 
