@@ -300,7 +300,7 @@ pins.update({
     "apache-tvm-ffi": "0.1.11",
     # vLLM 0.34 requires huggingface-hub>=2.0; transformers<5.18 caps it at <2.0.
     "transformers": "5.19.0",
-    "numpy": "1.26.4",
+    "numpy": "2.5.5",
     "numba": "0.66.0+v0.1.0.ppu2.2.0",
     "llvmlite": "0.48.0",
     "pytest": "9.1.0",
@@ -315,7 +315,7 @@ Path("ppu-constraints.txt").write_text("".join(f"{n}=={v}\n" for n, v in sorted(
 Path("ppu-requirements.txt").write_text("\n".join(sorted(pins)) + "\n")
 # Source dependency pins may lag the SDK wheels already installed above.
 Path("runtime-overrides.txt").write_text(
-    "numpy==1.26.4\n"
+    "numpy==2.5.5\n"
     "numba==0.66.0+v0.1.0.ppu2.2.0\n"
     # Exclude SDK-suffixed wrapper versions from the plain llvmlite release pin.
     "llvmlite===0.48.0\n"
@@ -350,7 +350,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         /tmp/wheels/vllm/vllm-*.whl \
         /tmp/wheels/vllm/vllm_sail-*.whl \
     && uv pip install --python .venv/bin/python --index-url "${PIP_DEFAULT_INDEX}" \
-        --no-deps numpy==1.26.4 \
+        --no-deps numpy==2.5.5 \
     && uv pip install --python .venv/bin/python --index-url "${PPU_PIP_INDEX}" \
         --no-deps ml-dtypes==0.6.0 \
     && rm -rf /tmp/wheels
@@ -362,6 +362,14 @@ from pathlib import Path
 from packaging.requirements import Requirement
 
 assert version("ml-dtypes") == "0.6.0"
+for spec in requires("scipy") or []:
+    requirement = Requirement(spec)
+    if requirement.name.lower() != "numpy":
+        continue
+    if requirement.marker and not requirement.marker.evaluate({"extra": ""}):
+        continue
+    assert requirement.specifier.contains(version("numpy"), prereleases=True), (spec, version("numpy"))
+print("numpy:", version("numpy"), "scipy:", version("scipy"))
 for group in ("vllm.platform_plugins", "vllm.general_plugins"):
     assert any(ep.name == "ppu" and ep.value.startswith("vllm_sail:")
                for ep in entry_points(group=group)), group
@@ -401,10 +409,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         --overrides runtime-overrides.txt \
         pytest-asyncio pytest-xdist py-spy \
     && uv pip install --python .venv/bin/python --index-url "${PIP_DEFAULT_INDEX}" \
-        --no-deps numpy==1.26.4 \
+        --no-deps numpy==2.5.5 \
     && uv pip install --python .venv/bin/python --index-url "${PPU_PIP_INDEX}" \
         --no-deps ml-dtypes==0.6.0 \
-    && .venv/bin/python -c 'from importlib.metadata import version; assert version("numpy") == "1.26.4"; assert version("ml-dtypes") == "0.6.0"' \
+    && .venv/bin/python -c 'from importlib.metadata import version; assert version("numpy") == "2.5.5"; assert version("ml-dtypes") == "0.6.0"' \
     && pre-commit --version
 
 WORKDIR /workspace
