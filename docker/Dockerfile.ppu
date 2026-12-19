@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
-# Build from this Dockerfile-only branch; no local vLLM sources are required.
+# Install the published wheel pair by default.
 # docker build --platform linux/amd64 -f docker/Dockerfile.ppu -t vllm:ppu .
-# docker build --platform linux/amd64 -f docker/Dockerfile.ppu --build-arg VLLM_INSTALL_MODE=packages -t vllm:ppu-packages .
+# docker build --platform linux/amd64 -f docker/Dockerfile.ppu --build-arg VLLM_INSTALL_MODE=source -t vllm:ppu-source .
 # docker build --platform linux/amd64 -f docker/Dockerfile.ppu --target framework -t vllm:ppu-dev .
 ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:2.13.0-ubuntu24.04-cuda13.0-py312-v2.2.2
 ARG PPU_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
@@ -11,13 +11,13 @@ ARG MAX_JOBS=16
 ARG CPU_TEST_PYTHON_VERSION=3.12
 ARG FFMPEG_VERSION=7.1.3
 ARG FFMPEG_SHA256=e0b04c4b43d7e6d67cb6710334fb513adf13ac860532f30e1d0ac4c231f232fb
-ARG VLLM_INSTALL_MODE=source
-ARG VLLM_SAIL_BUILD_REF=main
-# Published wheel URLs and matching SHA-256 digests.
-ARG VLLM_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_generic/vllm/0.34.0+v0.1.0.ppu2.2.1/vllm-0.34.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl
-ARG VLLM_WHEEL_SHA256=aae841b6c57dcc79b7aa9a38abf450de34f5b9bb893fff756e14eb1d0a182d3e
-ARG VLLM_SAIL_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_generic/vllm_sail/0.34.0+ppu2.2.1/vllm_sail-0.34.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl
-ARG VLLM_SAIL_WHEEL_SHA256=c0861667c556d843a5e5eb9503b3759e0fc2f90c4a48ed368429fde5b08260a8
+ARG VLLM_INSTALL_MODE=packages
+ARG VLLM_SAIL_BUILD_REF=f0684b75c8c9afb2617a10012f7da9da04d0f6bb
+# Cudafy run 50421154174 attempt 1 built Sail against vLLM 89a179d9749db0b58f34f7e2fc4e230d5a7051de.
+ARG VLLM_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/cudafy-for-sail/2026-12-19-0902/vllm-0.36.0rc2.dev0%2Bg89a179d9749db0b58f34f7e2fc4e230d5a7051de.d20261219.empty-cp312-cp312-linux_x86_64.whl
+ARG VLLM_WHEEL_SHA256=165448a7af6601b496a50c6c5d3b42804f990cfcb3786da6399bb27082755fa3
+ARG VLLM_SAIL_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/cudafy-for-sail/2026-12-19-0902/vllm_sail-0.32.0rc2.dev227%2Bgf0684b7-cp312-cp312-linux_x86_64.whl
+ARG VLLM_SAIL_WHEEL_SHA256=06ac70255657f587d2d69e1b11f2f27f293e6fc31cc6b1e60125c0b22a4296d7
 ARG FLASHINFER_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-03-1238/flashinfer_python-0.7.4-1cudafyd5be9a57684d-py3-none-any.whl
 ARG FLASHINFER_WHEEL_SHA256=dbfc4e81af7b62179742a370bb07ad8fed77e8b906cf0504bc0e2ab6b01f8e99
 # Keep SDK-specific local versions; never substitute upstream CUDA packages.
@@ -51,7 +51,7 @@ FROM python:${CPU_TEST_PYTHON_VERSION}-bookworm AS cpu-test
 RUN python -m pip install --no-cache-dir \
         'cmake>=3.26.1' pytest pytest-cov coverage ruff pre-commit \
         'setuptools>=77.0.3,<81' 'setuptools-scm>=8,<9' wheel 'pydantic>=2' \
-        'tomli; python_version < "3.11"' 'transformers>=5.16.1,<5.20.0'
+        'tomli; python_version < "3.11"' 'transformers==5.27.0' 'huggingface-hub==2.6.0'
 
 FROM ${PPU_BASE_IMAGE} AS base
 
@@ -205,14 +205,15 @@ case "$VLLM_INSTALL_MODE" in
             filename="$(basename -- "${url%%[?#]*}")"
             # The wheel publisher URL-encodes the local version separator.
             filename="${filename//%2[Bb]/+}"
-            if [[ "$filename" != "$distribution"-*.whl ||
+            if [[ "$url" != https://* || "$url" == *[[:space:]]* ||
+                  "$filename" != "$distribution"-*.whl ||
                   ! "$checksum" =~ ^[[:xdigit:]]{64}$ ]]; then
-                printf 'Provide a wheel URL and SHA-256 for %s\n' "$distribution" >&2
+                printf 'Provide an HTTPS wheel URL and SHA-256 for %s\n' "$distribution" >&2
                 exit 1
             fi
             curl --fail --location --globoff --retry 3 --connect-timeout 30 \
-                -o "/wheels/$filename" -- "$url"
-            printf '%s  /wheels/%s\n' "$checksum" "$filename" | sha256sum -c -
+                --proto '=https' -o "/wheels/$filename" -- "$url"
+            printf '%s  /wheels/%s\n' "${checksum,,}" "$filename" | sha256sum -c -
         }
         download_wheel vllm "$VLLM_WHEEL_URL" "$VLLM_WHEEL_SHA256"
         download_wheel vllm_sail "$VLLM_SAIL_WHEEL_URL" "$VLLM_SAIL_WHEEL_SHA256"
@@ -299,8 +300,9 @@ for wheel in Path("/tmp/wheels/ppu").glob("*.whl"):
 pins.update({
     "z3-solver": "4.15.4.0",
     "apache-tvm-ffi": "0.1.11",
-    # vLLM 0.34 requires huggingface-hub>=2.0; transformers<5.18 caps it at <2.0.
-    "transformers": "5.19.0",
+    # Match the pinned upstream release lock.
+    "transformers": "5.27.0",
+    "huggingface-hub": "2.6.0",
     "numpy": "2.5.5",
     "scipy": "1.18.1",
     "mistral-common": "1.13.1",
@@ -428,11 +430,11 @@ FROM vllm_install AS runtime
 RUN /opt/vllm/.venv/bin/python -m compileall -q -j 4 \
     /opt/vllm/.venv/lib/python3.12/site-packages
 
-ARG VLLM_BUILD_COMMIT=baf1dbedbdfdd45ef1f77740c7a9752b520998c0
+ARG VLLM_BUILD_COMMIT=unknown
 ARG VLLM_SAIL_BUILD_REF
 ARG VLLM_INSTALL_MODE
 LABEL org.opencontainers.image.source="https://github.com/flytiger-eco/vllm-for-sail" \
-      org.opencontainers.image.version="0.34.0" \
+      org.opencontainers.image.version="0.36.0" \
       org.opencontainers.image.revision="${VLLM_BUILD_COMMIT}" \
       ai.vllm.sail.ref="${VLLM_SAIL_BUILD_REF}" \
       ai.vllm.install-mode="${VLLM_INSTALL_MODE}"

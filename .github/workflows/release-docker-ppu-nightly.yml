@@ -1,12 +1,6 @@
-name: Release Docker Images Nightly (PPU)
+name: Build Docker Image (PPU v0.36)
 
-# Scheduled runs build releases/latest; manual runs use their selected branch or tag.
 on:
-  push:
-    branches:
-      - releases/latest
-    paths:
-      - docker/Dockerfile.ppu
   workflow_dispatch:
     inputs:
       install_mode:
@@ -16,18 +10,16 @@ on:
         options:
           - packages
           - source
-        default: source
+        default: packages
       push:
         description: 'Push images to GitHub Packages (ghcr.io); disable for a build-only run'
         required: false
         type: boolean
-        default: true
-  schedule:
-    # Every day at 00:00 Beijing Time (16:00 UTC).
-    - cron: '0 16 * * *'
+        default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'releases/latest' || github.ref }}-${{ inputs.install_mode || 'source' }}
+  # Both modes use the same release tags.
+  group: ${{ github.workflow }}-${{ inputs.push && 'publish-v0.36.0' || inputs.install_mode }}
   cancel-in-progress: false
 
 permissions:
@@ -35,7 +27,7 @@ permissions:
   packages: write
 
 env:
-  VLLM_INSTALL_MODE: ${{ inputs.install_mode || 'source' }}
+  VLLM_INSTALL_MODE: ${{ inputs.install_mode }}
 
 jobs:
   build:
@@ -45,8 +37,7 @@ jobs:
       - name: Checkout build ref
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.event_name == 'schedule' && 'refs/heads/releases/latest' || github.sha }}
-          submodules: recursive
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Set up Docker Buildx
@@ -58,41 +49,31 @@ jobs:
           set -euo pipefail
           owner_lc=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           date_tag=$(date -u +%Y%m%d)
-          # Record the checked-out commit, not GITHUB_SHA from the triggering branch.
           commit=$(git rev-parse HEAD)
           short_sha="${commit:0:7}"
-          suffix=
-          if [[ "$VLLM_INSTALL_MODE" == source ]]; then
-            suffix=-source
-          fi
-          image="ghcr.io/${owner_lc}/vllm-ppu"
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            image+="-nightly"
-          fi
-          tags="${image}:latest-${date_tag}-cuda13.0.0-sdk2.2.2-${short_sha}${suffix}"
+          image="ghcr.io/${owner_lc}/vllm-ppu-nightly"
+          tag="v0.36.0-${date_tag}-cuda13.0.0-sdk2.2.2-${short_sha}"
           {
             printf 'commit=%s\n' "$commit"
-            printf 'tags<<EOF\n%s\nEOF\n' "$tags"
+            printf 'tags<<EOF\n%s:%s\n%s:nightly-v0.36.0\nEOF\n' "$image" "$tag" "$image"
           } >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Packages
-        if: github.event_name != 'workflow_dispatch' || inputs.push
+        if: inputs.push
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push image
+      - name: Build image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/Dockerfile.ppu
           platforms: linux/amd64
-          push: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+          push: ${{ inputs.push }}
           provenance: false
-          # A moving source ref must be fetched again even when Docker inputs are unchanged.
-          no-cache-filters: ${{ env.VLLM_INSTALL_MODE == 'source' && 'vllm_wheels' || '' }}
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
             VLLM_INSTALL_MODE=${{ env.VLLM_INSTALL_MODE }}
@@ -102,7 +83,7 @@ jobs:
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
           COMMIT: ${{ steps.meta.outputs.commit }}
-          PUSH: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+          PUSH: ${{ inputs.push }}
         run: |
           {
             printf 'Wheel mode `%s`, build commit `%s`, push `%s`\n\n' \
