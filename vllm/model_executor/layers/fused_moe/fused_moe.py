@@ -885,9 +885,7 @@ def invoke_fused_moe_triton_kernel(
     even_Ks = (
         B.size(2) % BLOCK_SIZE_K == 0
         and current_platform.has_device_capability((8, 9))
-        and not (
-            current_platform.is_ppu() and current_platform.is_device_capability(90)
-        )
+        and not current_platform.is_v900()
     )
 
     if NVTX_PROFILE:

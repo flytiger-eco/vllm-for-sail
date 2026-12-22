@@ -284,9 +284,10 @@ def _fwd_kernel_ep_scatter_2_optimal(
     )
 
     if HAS_EXPERT_MAP:
-        expert_loc = tl.load(expert_map + expert_loc, mask=(expert_loc != -1)).to(
-            expert_loc.dtype
-        )
+        # Masked lanes must stay invalid, just as in count_expert_num_tokens.
+        expert_loc = tl.load(
+            expert_map + expert_loc, mask=expert_loc >= 0, other=-1
+        ).to(expert_loc.dtype)
     tt_mask = expert_mask & (expert_loc >= 0)
     if tt_mask.sum() == 0:
         return

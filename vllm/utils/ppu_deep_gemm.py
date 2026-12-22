@@ -260,7 +260,7 @@ def _lazy_init() -> None:
 
     try:
         _dg = importlib.import_module("deep_gemm")
-    except ImportError as exc:
+    except (ImportError, OSError) as exc:
         # has_deep_gemm() also sees the bundled NVIDIA package. Its API
         # cannot substitute for the V900 runtime.
         if not is_v900():
@@ -367,7 +367,9 @@ def supports_grouped_gemm(dtype: str, *, masked: bool) -> bool:
     if not is_v900():
         return True
     _lazy_init()
-    if dtype == "fp8" and not callable(_transform_sf_into_required_layout_impl):
+    if dtype in ("fp8", "mxfp4") and not callable(
+        _transform_sf_into_required_layout_impl
+    ):
         return False
     entries = {
         "bf16": (_bf16_grouped_nopad_impl, _bf16_grouped_masked_impl),
@@ -437,10 +439,22 @@ def m_grouped_fp8_gemm_nt_nopad(a, b, out, rows, counts=None, **kwargs):
     if is_v900():
         kwargs.setdefault("disable_ue8m0_cast", True)
         if _fp8_compact:
-            if counts is None:
-                raise ValueError("Compact FP8 GEMM requires per-expert token counts")
+            groups = b[0].shape[0]
+            if (
+                groups == 0
+                or counts is None
+                or counts.shape != (groups,)
+                or counts.dtype != torch.int32
+                or counts.device != out.device
+                or a[0].shape[0] != out.shape[0]
+            ):
+                raise ValueError("Compact FP8 requires matching rows and int32 counts")
+            if out.shape[0] == 0:
+                return
             a = (a[0], a[1].contiguous())
-            expected_m = max(1, cdiv(out.shape[0], b[0].shape[0]))
+            # Compact rows have alignment 1. Use capacity as a host-side
+            # scheduling hint, never synchronize to read device counts.
+            expected_m = cdiv(out.shape[0], groups)
             return _fp8_grouped_nopad_impl(a, b, out, counts, expected_m, **kwargs)
         return _fp8_grouped_nopad_impl(a, b, out, rows, **kwargs)
     if counts is None:
@@ -480,7 +494,7 @@ def bf16_gemm_nt(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor):
 
 @functools.cache
 def is_v900() -> bool:
-    return current_platform.is_ppu() and current_platform.is_device_capability(90)
+    return current_platform.is_v900()
 
 
 def bf16_dense_deepgemm_enabled() -> bool:
@@ -601,13 +615,13 @@ def preprocess_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
         _upcast_e8m0_to_fp32,
     )
 
+    if not callable(_transform_sf_into_required_layout_impl):
+        raise RuntimeError("V900 MXFP4 requires transform_sf_into_required_layout")
     sf = _upcast_e8m0_to_fp32(scales.contiguous())
-    if callable(_transform_sf_into_required_layout_impl):
-        groups, n, blocks = sf.shape
-        return transform_sf_into_required_layout(
-            sf, n, blocks * 32, (1, 32), num_groups=groups
-        )
-    return sf
+    groups, n, blocks = sf.shape
+    return transform_sf_into_required_layout(
+        sf, n, blocks * 32, (1, 32), num_groups=groups
+    )
 
 
 def _v900_grouped_fp4(impl, a, b, bias, out, rows, expected_m=None, **kwargs):
@@ -630,12 +644,14 @@ def _v900_grouped_fp4(impl, a, b, bias, out, rows, expected_m=None, **kwargs):
     if expected_m is None:
         impl(a, b, out, rows, **kwargs)
         if bias is not None and bias.numel():
-            # Padding rows carry -1 and are discarded by unpermute.
-            out.add_(bias[rows.clamp_min(0)].to(out.dtype))
+            # Keep FP32 bias until the final store. Padding is not expert 0.
+            selected = bias[rows.clamp_min(0)]
+            selected.masked_fill_(rows[:, None] < 0, 0)
+            out.add_(selected)
     else:
         impl(a, b, out, rows, expected_m, **kwargs)
         if bias is not None and bias.numel():
-            out.add_(bias.unsqueeze(1).to(out.dtype))
+            out.add_(bias.unsqueeze(1))
 
 
 def m_grouped_fp4_gemm_nt_nopad(*args, **kwargs):
@@ -807,6 +823,14 @@ def get_paged_mqa_logits_metadata(
     _lazy_init()
     if _get_paged_mqa_logits_metadata_impl is None:
         return _missing()
+    if is_v900():
+        # V900 uses the three-argument scheduler. Only scheduling sees
+        # the dummy four-token group; never mutate the actual decode lengths.
+        if context_lens.numel() == 0:
+            raise ValueError("V900 MQA scheduling requires a nonempty batch")
+        lengths = context_lens.clone()
+        lengths[:1].masked_fill_(~context_lens.any(), 4)
+        return _get_paged_mqa_logits_metadata_impl(lengths, block_size, num_sms)
     kwargs = {}
     if metadata_extra is not None:
         kwargs["metadata_extra"] = metadata_extra
