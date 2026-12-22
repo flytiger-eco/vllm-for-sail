@@ -31,13 +31,13 @@ ARG PPU_PACKAGES="\
     deep_select==1.0.1+v1.0.1.ppu2.2.1 \
     flash_attn==2.8.2+v1.0.0.ppu2.2.1 \
     flash_attn_3==3.0.0+v1.0.0.ppu2.2.1 \
-    flash_mla==2.1.0+v1.1.0.ppu2.2.1 \
+    flash_mla==2.1.0+v1.1.1.ppu2.2.1 \
     mooncake==0.3.12.post1+v0.1.0.ppu2.2.0 \
     msa-for-sail==0.1.1+v0.1.2.ppu2.2.2 \
     numba==0.68.0+v0.1.0.ppu2.2.2 \
     pla==1.2.0+ppu2.2.2 \
-    sailify==1.0.0+ppu2.2.1 \
-    tilelang==0.1.12+v0.1.0.ppu2.2.1 \
+    sailify==1.0.1+ppu2.2.1 \
+    tilelang==0.1.15+v0.1.0.ppu2.2.1 \
     torchaudio==2.11.0+v0.1.0.ppu2.2.0 \
     torchao==0.17.0+v0.1.0.ppu2.2.0 \
     torchcodec==0.15.0+v0.1.0.ppu2.2.0 \
