@@ -10,6 +10,9 @@
 
 namespace vllm {
 
+// Pass activation types to global kernels. HGGC can mangle function-pointer
+// template arguments differently across targets in a single binary.
+
 // `alpha` and `beta` are applied to opposite operands:
 //   - alpha lives INSIDE the activation (the activated half): the gated
 //     activation computes act_half * sigmoid(alpha * act_half).
@@ -17,8 +20,7 @@ namespace vllm {
 // So the result is always ACT(act_half, alpha) * (other_half + beta).
 // Which half is which depends on `act_first` (see below). Defaults
 // alpha=1.0, beta=0.0 reproduce the plain SwiGLU/GeGLU behavior.
-template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&, const float),
-          bool act_first, bool HAS_CLAMP>
+template <typename scalar_t, typename Act, bool act_first, bool HAS_CLAMP>
 __device__ __forceinline__ scalar_t compute(const scalar_t& x,
                                             const scalar_t& y,
                                             const float limit,
@@ -33,7 +35,7 @@ __device__ __forceinline__ scalar_t compute(const scalar_t& x,
     }
     // act_first: gate is the activated half -> alpha applies to gate;
     // beta is added to up (the non-activated half).
-    return (scalar_t)(ACT_FN(gate, alpha) * ((float)up + beta));
+    return (scalar_t)(Act{}(gate, alpha) * ((float)up + beta));
   } else {
     scalar_t gate = x;
     scalar_t up = y;
@@ -43,13 +45,11 @@ __device__ __forceinline__ scalar_t compute(const scalar_t& x,
     }
     // !act_first: up is the activated half -> alpha applies to up;
     // beta is added to gate (the non-activated half).
-    return (scalar_t)(((float)gate + beta) * ACT_FN(up, alpha));
+    return (scalar_t)(((float)gate + beta) * Act{}(up, alpha));
   }
 }
 
-template <typename packed_t,
-          packed_t (*PACKED_ACT_FN)(const packed_t&, const float),
-          bool act_first, bool HAS_CLAMP>
+template <typename packed_t, typename PackedAct, bool act_first, bool HAS_CLAMP>
 __device__ __forceinline__ packed_t packed_compute(const packed_t& x,
                                                    const packed_t& y,
                                                    const float limit,
@@ -69,7 +69,7 @@ __device__ __forceinline__ packed_t packed_compute(const packed_t& x,
     }
     // act_first: gate is the activated half -> alpha applies to gate;
     // beta is added to up (the non-activated half).
-    float2 activated = cast_to_float2(PACKED_ACT_FN(gate, alpha));
+    float2 activated = cast_to_float2(PackedAct{}(gate, alpha));
     activated.x *= u.x + beta;
     activated.y *= u.y + beta;
     return cast_to_packed<packed_t>(activated);
@@ -87,7 +87,7 @@ __device__ __forceinline__ packed_t packed_compute(const packed_t& x,
     }
     // !act_first: up is the activated half -> alpha applies to up;
     // beta is added to gate (the non-activated half).
-    float2 activated = cast_to_float2(PACKED_ACT_FN(up, alpha));
+    float2 activated = cast_to_float2(PackedAct{}(up, alpha));
     activated.x *= g.x + beta;
     activated.y *= g.y + beta;
     return cast_to_packed<packed_t>(activated);
@@ -95,10 +95,9 @@ __device__ __forceinline__ packed_t packed_compute(const packed_t& x,
 }
 
 // Activation and gating kernel template.
-template <typename scalar_t, typename packed_t,
-          scalar_t (*ACT_FN)(const scalar_t&, const float),
-          packed_t (*PACKED_ACT_FN)(const packed_t&, const float),
-          bool act_first, bool use_vec, bool HAS_CLAMP, bool use_256b = false>
+template <typename scalar_t, typename packed_t, typename Act,
+          typename PackedAct, bool act_first, bool use_vec, bool HAS_CLAMP,
+          bool use_256b = false>
 __global__ void act_and_mul_kernel(
     scalar_t* __restrict__ out,          // [..., d]
     const scalar_t* __restrict__ input,  // [..., 2, d]
@@ -127,9 +126,8 @@ __global__ void act_and_mul_kernel(
       }
 #pragma unroll
       for (int j = 0; j < pvec_t::NUM_ELTS; j++) {
-        x.elts[j] =
-            packed_compute<packed_t, PACKED_ACT_FN, act_first, HAS_CLAMP>(
-                x.elts[j], y.elts[j], limit, alpha, beta);
+        x.elts[j] = packed_compute<packed_t, PackedAct, act_first, HAS_CLAMP>(
+            x.elts[j], y.elts[j], limit, alpha, beta);
       }
       if constexpr (use_256b) {
         st256(x, &out_vec[i]);
@@ -142,8 +140,8 @@ __global__ void act_and_mul_kernel(
     for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
       const scalar_t x = VLLM_LDG(&x_ptr[idx]);
       const scalar_t y = VLLM_LDG(&y_ptr[idx]);
-      out_ptr[idx] = compute<scalar_t, ACT_FN, act_first, HAS_CLAMP>(
-          x, y, limit, alpha, beta);
+      out_ptr[idx] = compute<scalar_t, Act, act_first, HAS_CLAMP>(x, y, limit,
+                                                                  alpha, beta);
     }
   }
 }
@@ -153,77 +151,90 @@ __global__ void act_and_mul_kernel(
 // is exactly SiLU; only the clamp path (silu_and_mul_with_clamp) passes a
 // non-default alpha. Activations that do not use alpha simply ignore it.
 template <typename T>
-__device__ __forceinline__ T silu_kernel(const T& x, const float alpha) {
-  // x * sigmoid(alpha * x)
-  return (T)(((float)x) / (1.0f + expf((float)-x * alpha)));
-}
+struct SiluOp {
+  __device__ __forceinline__ T operator()(const T& x, const float alpha) const {
+    // x * sigmoid(alpha * x)
+    return (T)(((float)x) / (1.0f + expf((float)-x * alpha)));
+  }
+};
 
 template <typename packed_t>
-__device__ __forceinline__ packed_t packed_silu_kernel(const packed_t& val,
-                                                       const float alpha) {
-  // x * sigmoid(alpha * x)
-  float2 fval = cast_to_float2(val);
-  fval.x = fval.x / (1.0f + expf(-fval.x * alpha));
-  fval.y = fval.y / (1.0f + expf(-fval.y * alpha));
-  return cast_to_packed<packed_t>(fval);
-}
+struct PackedSiluOp {
+  __device__ __forceinline__ packed_t operator()(const packed_t& val,
+                                                 const float alpha) const {
+    // x * sigmoid(alpha * x)
+    float2 fval = cast_to_float2(val);
+    fval.x = fval.x / (1.0f + expf(-fval.x * alpha));
+    fval.y = fval.y / (1.0f + expf(-fval.y * alpha));
+    return cast_to_packed<packed_t>(fval);
+  }
+};
 
 template <typename T>
-__device__ __forceinline__ T gelu_kernel(const T& x, const float /*alpha*/) {
-  // Equivalent to PyTorch GELU with 'none' approximation.
-  // Refer to:
-  // https://github.com/pytorch/pytorch/blob/8ac9b20d4b090c213799e81acf48a55ea8d437d6/aten/src/ATen/native/cuda/ActivationGeluKernel.cu#L36-L38
-  const float f = (float)x;
-  constexpr float ALPHA = M_SQRT1_2;
-  return (T)(f * 0.5f * (1.0f + ::erf(f * ALPHA)));
-}
+struct GeluOp {
+  __device__ __forceinline__ T operator()(const T& x,
+                                          const float /*alpha*/) const {
+    // Equivalent to PyTorch GELU with 'none' approximation.
+    // Refer to:
+    // https://github.com/pytorch/pytorch/blob/8ac9b20d4b090c213799e81acf48a55ea8d437d6/aten/src/ATen/native/cuda/ActivationGeluKernel.cu#L36-L38
+    const float f = (float)x;
+    constexpr float ALPHA = M_SQRT1_2;
+    return (T)(f * 0.5f * (1.0f + ::erf(f * ALPHA)));
+  }
+};
 
 template <typename packed_t>
-__device__ __forceinline__ packed_t packed_gelu_kernel(const packed_t& val,
-                                                       const float /*alpha*/) {
-  // Equivalent to PyTorch GELU with 'none' approximation.
-  // Refer to:
-  // https://github.com/pytorch/pytorch/blob/8ac9b20d4b090c213799e81acf48a55ea8d437d6/aten/src/ATen/native/cuda/ActivationGeluKernel.cu#L36-L38
-  constexpr float ALPHA = M_SQRT1_2;
-  float2 fval = cast_to_float2(val);
-  fval.x = fval.x * 0.5f * (1.0f + ::erf(fval.x * ALPHA));
-  fval.y = fval.y * 0.5f * (1.0f + ::erf(fval.y * ALPHA));
-  return cast_to_packed<packed_t>(fval);
-}
+struct PackedGeluOp {
+  __device__ __forceinline__ packed_t operator()(const packed_t& val,
+                                                 const float /*alpha*/) const {
+    // Equivalent to PyTorch GELU with 'none' approximation.
+    // Refer to:
+    // https://github.com/pytorch/pytorch/blob/8ac9b20d4b090c213799e81acf48a55ea8d437d6/aten/src/ATen/native/cuda/ActivationGeluKernel.cu#L36-L38
+    constexpr float ALPHA = M_SQRT1_2;
+    float2 fval = cast_to_float2(val);
+    fval.x = fval.x * 0.5f * (1.0f + ::erf(fval.x * ALPHA));
+    fval.y = fval.y * 0.5f * (1.0f + ::erf(fval.y * ALPHA));
+    return cast_to_packed<packed_t>(fval);
+  }
+};
 
 template <typename T>
-__device__ __forceinline__ T gelu_tanh_kernel(const T& x,
-                                              const float /*alpha*/) {
-  // Equivalent to PyTorch GELU with 'tanh' approximation.
-  // Refer to:
-  // https://github.com/pytorch/pytorch/blob/8ac9b20d4b090c213799e81acf48a55ea8d437d6/aten/src/ATen/native/cuda/ActivationGeluKernel.cu#L25-L30
-  const float f = (float)x;
-  constexpr float BETA = M_SQRT2 * M_2_SQRTPI * 0.5f;
-  constexpr float KAPPA = 0.044715;
-  float x_cube = f * f * f;
-  float inner = BETA * (f + KAPPA * x_cube);
-  return (T)(0.5f * f * (1.0f + ::tanhf(inner)));
-}
+struct GeluTanhOp {
+  __device__ __forceinline__ T operator()(const T& x,
+                                          const float /*alpha*/) const {
+    // Equivalent to PyTorch GELU with 'tanh' approximation.
+    // Refer to:
+    // https://github.com/pytorch/pytorch/blob/8ac9b20d4b090c213799e81acf48a55ea8d437d6/aten/src/ATen/native/cuda/ActivationGeluKernel.cu#L25-L30
+    const float f = (float)x;
+    constexpr float BETA = M_SQRT2 * M_2_SQRTPI * 0.5f;
+    constexpr float KAPPA = 0.044715;
+    float x_cube = f * f * f;
+    float inner = BETA * (f + KAPPA * x_cube);
+    return (T)(0.5f * f * (1.0f + ::tanhf(inner)));
+  }
+};
 
 template <typename packed_t>
-__device__ __forceinline__ packed_t
-packed_gelu_tanh_kernel(const packed_t& val, const float /*alpha*/) {
-  // Equivalent to PyTorch GELU with 'tanh' approximation.
-  // Refer to:
-  // https://github.com/pytorch/pytorch/blob/8ac9b20d4b090c213799e81acf48a55ea8d437d6/aten/src/ATen/native/cuda/ActivationGeluKernel.cu#L25-L30
-  float2 fval = cast_to_float2(val);
-  constexpr float BETA = M_SQRT2 * M_2_SQRTPI * 0.5f;
-  constexpr float KAPPA = 0.044715;
+struct PackedGeluTanhOp {
+  __device__ __forceinline__ packed_t operator()(const packed_t& val,
+                                                 const float /*alpha*/) const {
+    // Equivalent to PyTorch GELU with 'tanh' approximation.
+    // Refer to:
+    // https://github.com/pytorch/pytorch/blob/8ac9b20d4b090c213799e81acf48a55ea8d437d6/aten/src/ATen/native/cuda/ActivationGeluKernel.cu#L25-L30
+    float2 fval = cast_to_float2(val);
+    constexpr float BETA = M_SQRT2 * M_2_SQRTPI * 0.5f;
+    constexpr float KAPPA = 0.044715;
 
-  float x_cube = fval.x * fval.x * fval.x;
-  float inner = BETA * (fval.x + KAPPA * x_cube);
-  fval.x = 0.5f * fval.x * (1.0f + ::tanhf(inner));
+    float x_cube = fval.x * fval.x * fval.x;
+    float inner = BETA * (fval.x + KAPPA * x_cube);
+    fval.x = 0.5f * fval.x * (1.0f + ::tanhf(inner));
 
-  x_cube = fval.y * fval.y * fval.y;
-  inner = BETA * (fval.y + KAPPA * x_cube);
-  fval.y = 0.5f * fval.y * (1.0f + ::tanhf(inner));
-  return cast_to_packed<packed_t>(fval);
-}
+    x_cube = fval.y * fval.y * fval.y;
+    inner = BETA * (fval.y + KAPPA * x_cube);
+    fval.y = 0.5f * fval.y * (1.0f + ::tanhf(inner));
+    return cast_to_packed<packed_t>(fval);
+  }
+};
 
 }  // namespace vllm
 
@@ -290,8 +301,8 @@ packed_gelu_tanh_kernel(const packed_t& val, const float /*alpha*/) {
 void silu_and_mul(torch::stable::Tensor& out,    // [..., d]
                   torch::stable::Tensor& input)  // [..., 2 * d]
 {
-  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_kernel, vllm::packed_silu_kernel,
-                                true, false, 0.0f, 1.0f, 0.0f);
+  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::SiluOp, vllm::PackedSiluOp, true, false,
+                                0.0f, 1.0f, 0.0f);
 }
 
 void silu_and_mul_clamp(torch::stable::Tensor& out,    // [..., d]
@@ -300,9 +311,8 @@ void silu_and_mul_clamp(torch::stable::Tensor& out,    // [..., d]
   // out = (gate.clamp(max=limit) * sigmoid(alpha * gate.clamp(max=limit)))
   //       * (up.clamp(+-limit) + beta)
   // alpha=1.0, beta=0.0 reduce this to silu(gate) * up.
-  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_kernel, vllm::packed_silu_kernel,
-                                true, true, (float)limit, (float)alpha,
-                                (float)beta);
+  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::SiluOp, vllm::PackedSiluOp, true, true,
+                                (float)limit, (float)alpha, (float)beta);
 }
 
 void mul_and_silu(torch::stable::Tensor& out,    // [..., d]
@@ -310,46 +320,48 @@ void mul_and_silu(torch::stable::Tensor& out,    // [..., d]
 {
   // The difference between mul_and_silu and silu_and_mul is that mul_and_silu
   // applies the silu to the latter half of the input.
-  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_kernel, vllm::packed_silu_kernel,
-                                false, false, 0.0f, 1.0f, 0.0f);
+  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::SiluOp, vllm::PackedSiluOp, false, false,
+                                0.0f, 1.0f, 0.0f);
 }
 
 void gelu_and_mul(torch::stable::Tensor& out,    // [..., d]
                   torch::stable::Tensor& input)  // [..., 2 * d]
 {
-  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::gelu_kernel, vllm::packed_gelu_kernel,
-                                true, false, 0.0f, 1.0f, 0.0f);
+  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::GeluOp, vllm::PackedGeluOp, true, false,
+                                0.0f, 1.0f, 0.0f);
 }
 
 void gelu_tanh_and_mul(torch::stable::Tensor& out,    // [..., d]
                        torch::stable::Tensor& input)  // [..., 2 * d]
 {
-  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::gelu_tanh_kernel,
-                                vllm::packed_gelu_tanh_kernel, true, false,
-                                0.0f, 1.0f, 0.0f);
+  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::GeluTanhOp, vllm::PackedGeluTanhOp, true,
+                                false, 0.0f, 1.0f, 0.0f);
 }
 
 namespace vllm {
 
 template <typename T>
-__device__ __forceinline__ T fatrelu_kernel(const T& x, const float threshold) {
-  const float f = (float)x;
-  return (T)(f > threshold ? f : 0.0f);
-}
+struct FatreluOp {
+  __device__ __forceinline__ T operator()(const T& x,
+                                          const float threshold) const {
+    const float f = (float)x;
+    return (T)(f > threshold ? f : 0.0f);
+  }
+};
 
 template <typename packed_t>
-__device__ __forceinline__ packed_t
-packed_fatrelu_kernel(const packed_t& val, const float threshold) {
-  float2 fval = cast_to_float2(val);
-  fval.x = fval.x > threshold ? fval.x : 0.0f;
-  fval.y = fval.y > threshold ? fval.y : 0.0f;
-  return cast_to_packed<packed_t>(fval);
-}
+struct PackedFatreluOp {
+  __device__ __forceinline__ packed_t operator()(const packed_t& val,
+                                                 const float threshold) const {
+    float2 fval = cast_to_float2(val);
+    fval.x = fval.x > threshold ? fval.x : 0.0f;
+    fval.y = fval.y > threshold ? fval.y : 0.0f;
+    return cast_to_packed<packed_t>(fval);
+  }
+};
 
-template <typename scalar_t, typename packed_t,
-          scalar_t (*ACT_FN)(const scalar_t&, const float),
-          packed_t (*PACKED_ACT_FN)(const packed_t&, const float), bool use_vec,
-          bool use_256b = false>
+template <typename scalar_t, typename packed_t, typename Act,
+          typename PackedAct, bool use_vec, bool use_256b = false>
 __global__ void act_and_mul_kernel_with_param(
     scalar_t* __restrict__ out, const scalar_t* __restrict__ input, const int d,
     const float param) {
@@ -377,7 +389,7 @@ __global__ void act_and_mul_kernel_with_param(
       }
 #pragma unroll
       for (int j = 0; j < pvec_t::NUM_ELTS; j++) {
-        x.elts[j] = packed_mul(PACKED_ACT_FN(x.elts[j], param), y.elts[j]);
+        x.elts[j] = packed_mul(PackedAct{}(x.elts[j], param), y.elts[j]);
       }
       if constexpr (use_256b) {
         st256(x, &out_vec[i]);
@@ -390,25 +402,26 @@ __global__ void act_and_mul_kernel_with_param(
     for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
       const scalar_t x = VLLM_LDG(&x_ptr[idx]);
       const scalar_t y = VLLM_LDG(&y_ptr[idx]);
-      out_ptr[idx] = ACT_FN(x, param) * y;
+      out_ptr[idx] = Act{}(x, param) * y;
     }
   }
 }
 
 template <typename T>
-__device__ __forceinline__ T swigluoai_and_mul(const T& gate, const T& up,
-                                               float alpha, float limit) {
-  // Clamp gate to (-inf, limit] and up to [-limit, limit]
-  const float g = fminf((float)gate, limit);
-  const float u = fmaxf(fminf((float)up, limit), -limit);
-  // glu = gate * sigmoid(gate * alpha), then return (up + 1) * glu
-  return (T)((u + 1.0f) * g / (1.0f + expf(-g * alpha)));
-}
+struct SwigluoaiAndMulOp {
+  __device__ __forceinline__ T operator()(const T& gate, const T& up,
+                                          float alpha, float limit) const {
+    // Clamp gate to (-inf, limit] and up to [-limit, limit]
+    const float g = fminf((float)gate, limit);
+    const float u = fmaxf(fminf((float)up, limit), -limit);
+    // glu = gate * sigmoid(gate * alpha), then return (up + 1) * glu
+    return (T)((u + 1.0f) * g / (1.0f + expf(-g * alpha)));
+  }
+};
 
 // Interleaved gate/up: input has [gate0, up0, gate1, up1, ...].
 template <typename scalar_t,
-          scalar_t (*ACT_FN)(const scalar_t&, const scalar_t&, const float,
-                             const float)>
+          typename Act>
 __global__ void swigluoai_and_mul_kernel(
     scalar_t* __restrict__ out,          // [..., d]
     const scalar_t* __restrict__ input,  // [..., 2 * d] (interleaved)
@@ -443,14 +456,14 @@ __global__ void swigluoai_and_mul_kernel(
       auto* rp = reinterpret_cast<scalar_t*>(&r);
 #pragma unroll
       for (int j = 0; j < PAIRS; j++) {
-        rp[j] = ACT_FN(vp[2 * j], vp[2 * j + 1], alpha, limit);
+        rp[j] = Act{}(vp[2 * j], vp[2 * j + 1], alpha, limit);
       }
       out_vec[i] = r;
     }
     // Scalar cleanup for remaining elements
     for (int i = vec_end + threadIdx.x; i < d; i += blockDim.x) {
-      out_ptr[i] = ACT_FN(VLLM_LDG(&in_ptr[2 * i]),
-                          VLLM_LDG(&in_ptr[2 * i + 1]), alpha, limit);
+      out_ptr[i] = Act{}(VLLM_LDG(&in_ptr[2 * i]), VLLM_LDG(&in_ptr[2 * i + 1]),
+                         alpha, limit);
     }
   } else {
     // Scalar fallback for unaligned data or small d
@@ -459,7 +472,7 @@ __global__ void swigluoai_and_mul_kernel(
       const scalar_t gate = VLLM_LDG(&in_ptr[2 * idx]);
       // up = x[..., 1::2]   (odd indices)
       const scalar_t up = VLLM_LDG(&in_ptr[2 * idx + 1]);
-      out_ptr[idx] = ACT_FN(gate, up, alpha, limit);
+      out_ptr[idx] = Act{}(gate, up, alpha, limit);
     }
   }
 }
@@ -545,18 +558,18 @@ __global__ void swigluoai_and_mul_kernel(
 void fatrelu_and_mul(torch::stable::Tensor& out,    // [..., d],
                      torch::stable::Tensor& input,  // [..., 2 * d]
                      double threshold) {
-  LAUNCH_ACTIVATION_GATE_KERNEL_WITH_PARAM(
-      vllm::fatrelu_kernel, vllm::packed_fatrelu_kernel, threshold);
+  LAUNCH_ACTIVATION_GATE_KERNEL_WITH_PARAM(vllm::FatreluOp,
+                                           vllm::PackedFatreluOp, threshold);
 }
 void swigluoai_and_mul(torch::stable::Tensor& out,    // [..., d]
                        torch::stable::Tensor& input,  // [..., 2 * d]
                        double alpha, double limit) {
-  LAUNCH_SIGLUOAI_AND_MUL(vllm::swigluoai_and_mul, alpha, limit);
+  LAUNCH_SIGLUOAI_AND_MUL(vllm::SwigluoaiAndMulOp, alpha, limit);
 }
 namespace vllm {
 
 // Element-wise activation kernel template.
-template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&), bool use_vec,
+template <typename scalar_t, typename Act, bool use_vec,
           bool use_256b = false>
 __global__ void activation_kernel(
     scalar_t* __restrict__ out,          // [..., d]
@@ -584,7 +597,7 @@ __global__ void activation_kernel(
       auto* vp = reinterpret_cast<scalar_t*>(&v);
 #pragma unroll
       for (int j = 0; j < VEC_SIZE; j++) {
-        vp[j] = ACT_FN(vp[j]);
+        vp[j] = Act{}(vp[j]);
       }
       if constexpr (use_256b) {
         st256(v, &out_vec[i]);
@@ -596,7 +609,7 @@ __global__ void activation_kernel(
     // Scalar fallback for unaligned data or small d
     for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
       const scalar_t x = VLLM_LDG(&in_ptr[idx]);
-      out_ptr[idx] = ACT_FN(x);
+      out_ptr[idx] = Act{}(x);
     }
   }
 }
@@ -649,42 +662,48 @@ __global__ void activation_kernel(
 namespace vllm {
 
 template <typename T>
-__device__ __forceinline__ T gelu_new_kernel(const T& x) {
-  const float x3 = (float)(x * x * x);
-  const T t = (T)tanhf((T)(0.79788456f * (float)(x + (T)(0.044715f * x3))));
-  return ((T)0.5) * x * (((T)1.0) + t);
-}
+struct GeluNewOp {
+  __device__ __forceinline__ T operator()(const T& x) const {
+    const float x3 = (float)(x * x * x);
+    const T t = (T)tanhf((T)(0.79788456f * (float)(x + (T)(0.044715f * x3))));
+    return ((T)0.5) * x * (((T)1.0) + t);
+  }
+};
 
 template <typename T>
-__device__ __forceinline__ T gelu_fast_kernel(const T& x) {
-  const float f = (float)x;
-  const T t =
-      (T)tanhf(((T)(f * 0.79788456f)) * (((T)1.0) + (T)(0.044715f * f) * x));
-  return ((T)0.5) * x * (((T)1.0) + t);
-}
+struct GeluFastOp {
+  __device__ __forceinline__ T operator()(const T& x) const {
+    const float f = (float)x;
+    const T t =
+        (T)tanhf(((T)(f * 0.79788456f)) * (((T)1.0) + (T)(0.044715f * f) * x));
+    return ((T)0.5) * x * (((T)1.0) + t);
+  }
+};
 
 template <typename T>
-__device__ __forceinline__ T gelu_quick_kernel(const T& x) {
-  // x * sigmoid(1.702 * x)
-  return (T)(((float)x) / (1.0f + expf(-1.702f * (float)x)));
-}
+struct GeluQuickOp {
+  __device__ __forceinline__ T operator()(const T& x) const {
+    // x * sigmoid(1.702 * x)
+    return (T)(((float)x) / (1.0f + expf(-1.702f * (float)x)));
+  }
+};
 
 }  // namespace vllm
 
 void gelu_new(torch::stable::Tensor& out,    // [..., d]
               torch::stable::Tensor& input)  // [..., d]
 {
-  LAUNCH_ACTIVATION_KERNEL(vllm::gelu_new_kernel);
+  LAUNCH_ACTIVATION_KERNEL(vllm::GeluNewOp);
 }
 
 void gelu_fast(torch::stable::Tensor& out,    // [..., d]
                torch::stable::Tensor& input)  // [..., d]
 {
-  LAUNCH_ACTIVATION_KERNEL(vllm::gelu_fast_kernel);
+  LAUNCH_ACTIVATION_KERNEL(vllm::GeluFastOp);
 }
 
 void gelu_quick(torch::stable::Tensor& out,    // [..., d]
                 torch::stable::Tensor& input)  // [..., d]
 {
-  LAUNCH_ACTIVATION_KERNEL(vllm::gelu_quick_kernel);
+  LAUNCH_ACTIVATION_KERNEL(vllm::GeluQuickOp);
 }

@@ -216,7 +216,6 @@ def _fp8_linear_may_use_deep_gemm(module: torch.nn.Module) -> bool:
 
     # FIXME: this logic is brittle and incorrect - since we
     # could use DeepGEMM with for than just Fp8LinearMethod
-    block_size = get_mk_alignment_for_contiguous_layout()[0]
     if not (
         isinstance(module, LinearBase)
         and isinstance(module.quant_method, Fp8LinearMethod)
@@ -234,6 +233,7 @@ def _fp8_linear_may_use_deep_gemm(module: torch.nn.Module) -> bool:
             module.quant_method.fp8_linear, PPUDeepGemmFp8BlockScaledMMKernel
         )
 
+    block_size = get_mk_alignment_for_contiguous_layout()[0]
     w, _, block_sizes = _extract_data_from_linear_base_module(module)
 
     block_sizes_valid = (
@@ -350,7 +350,7 @@ def _get_grouped_gemm_params(
     w2: torch.Tensor,
     num_topk: int,
     max_tokens: int,
-) -> tuple[int, int, torch.Tensor]:
+) -> tuple[int, int, torch.Tensor, int]:
     assert w1.size(0) == w2.size(0), "w1 and w2 must have the same number of experts"
 
     block_m, block_k = get_mk_alignment_for_contiguous_layout(
@@ -376,6 +376,17 @@ def _get_grouped_gemm_params(
     expert_ids = torch.repeat_interleave(expert_ids_block, block_m, dim=0)
 
     return MAX_M, block_m, expert_ids, block_k
+
+
+def _grouped_fp8_m_values(max_m: int, block_m: int, experts: int) -> list[int]:
+    if envs.VLLM_DEEP_GEMM_WARMUP != "relax" or block_m != 1 or not is_v900():
+        return list(range(block_m, max_m + 1, block_m))
+    # Compact dispatch selects kernels by ceil(rows / experts). Map the
+    # boundaries in that space back to row counts for the actual warmup.
+    values = {1, max_m}
+    for tile in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192):
+        values.update(m * experts for m in (tile - 1, tile, tile + 1))
+    return sorted(m for m in values if 0 < m <= max_m)
 
 
 def _deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(
@@ -411,15 +422,18 @@ def _deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(
             )
         out = torch.empty((MAX_M, n), device=device, dtype=torch.bfloat16)
 
-        m_values = list(range(block_m, MAX_M + 1, block_m))
+        m_values = _grouped_fp8_m_values(MAX_M, block_m, w.size(0))
         m_values = _shard_m_values_chunked(m_values)
 
         for num_tokens in m_values:
             counts = None
             if is_v900() and block_m == 1:
-                # Compact GEMM consumes counts, not per-row expert ids.
-                counts = torch.zeros(w.size(0), device=device, dtype=torch.int32)
-                counts[0] = num_tokens
+                # Compact GEMM reads counts instead of the padded row map.
+                per_expert, extra = divmod(num_tokens, w.size(0))
+                counts = torch.full(
+                    (w.size(0),), per_expert, device=device, dtype=torch.int32
+                )
+                counts[:extra].add_(1)
             m_grouped_fp8_gemm_nt_nopad(
                 (a1q[:num_tokens], a1q_scales[:num_tokens]),
                 (w, w_scale),
@@ -884,7 +898,8 @@ def _deepgemm_grouped_fp4_gemm_nt_masked_warmup(
         (max_tokens_total * num_topk + num_experts - 1) // num_experts,
     )
 
-    block_m = get_mk_alignment_for_contiguous_layout()[0]
+    # The masked kernel takes expected_m, not the contiguous row alignment.
+    block_m = 16 if is_v900() else get_mk_alignment_for_contiguous_layout()[0]
     # Round up to block_m granularity
     max_tokens_per_expert = math.ceil(max_tokens_per_expert / block_m) * block_m
     max_tokens_per_expert = max(max_tokens_per_expert, block_m)
@@ -969,13 +984,10 @@ def _count_warmup_iterations(model: torch.nn.Module, max_tokens: int) -> int:
             MAX_M, block_m, _, _ = _get_grouped_gemm_params(
                 w13, w2, num_topk, max_tokens
             )
-            n_values = (MAX_M - block_m) // block_m + 1
-            if w13.size() not in seen_grouped_sizes:
-                total += n_values
-                seen_grouped_sizes.add(w13.size())
-            if w2.size() not in seen_grouped_sizes:
-                total += n_values
-                seen_grouped_sizes.add(w2.size())
+            for weight in (w13, w2):
+                if weight.size() not in seen_grouped_sizes:
+                    total += len(_grouped_fp8_m_values(MAX_M, block_m, weight.size(0)))
+                    seen_grouped_sizes.add(weight.size())
     return total
 
 
@@ -1068,10 +1080,7 @@ def _count_warmup_iterations_fp4_masked(model: torch.nn.Module, max_tokens: int)
             w13, _, w2, _, num_topk = _extract_data_from_fused_moe_module(m)
             if w13.size() in seen_masked_sizes and w2.size() in seen_masked_sizes:
                 continue
-            # Use _get_grouped_gemm_params for a consistent max-M calculation
-            _, block_m, _, _ = _get_grouped_gemm_params(
-                w13, w2, num_topk, max_tokens
-            )
+            block_m = 16 if is_v900() else get_mk_alignment_for_contiguous_layout()[0]
             num_experts = w13.size(0)
             dp_world = get_dp_group().world_size
             max_tokens_total = dp_world * max_tokens
