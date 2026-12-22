@@ -1062,6 +1062,10 @@ def _upcast_e8m0_to_fp32(scale: torch.Tensor) -> torch.Tensor:
     """
     exp_bits = scale.view(torch.uint8).to(torch.int32)
     fp32_bits = exp_bits << 23
+    # E8M0 has no zero or infinity. Its smallest value (2**-127)
+    # is subnormal in FP32, and the reserved byte 255 denotes NaN.
+    fp32_bits.masked_fill_(exp_bits == 0, 1 << 22)
+    fp32_bits.masked_fill_(exp_bits == 255, 0x7FC00000)
     return fp32_bits.view(torch.float32)
 
 

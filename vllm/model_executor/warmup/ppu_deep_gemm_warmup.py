@@ -37,6 +37,8 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod
 from vllm.tracing import instrument
 from vllm.utils.ppu_deep_gemm import (
+    bf16_gemm_nt,
+    is_v900,
     fp8_gemm_nt,
     get_compile_mode,
     get_deep_gemm_config,
@@ -79,7 +81,12 @@ def _shard_m_values_chunked(m_values: list[int]) -> list[int]:
     rank, world_size = _get_local_rank_and_size()
     if world_size <= 1 or not m_values:
         return m_values
-    chunk = int(len(m_values) // world_size)
+    # A V900 grouped warmup can have fewer aligned M values than ranks.
+    chunk = (
+        cdiv(len(m_values), world_size)
+        if is_v900()
+        else len(m_values) // world_size
+    )
     start = rank * chunk
     end = min(len(m_values), start + chunk)
     return m_values[start:end]
@@ -209,7 +216,6 @@ def _fp8_linear_may_use_deep_gemm(module: torch.nn.Module) -> bool:
 
     # FIXME: this logic is brittle and incorrect - since we
     # could use DeepGEMM with for than just Fp8LinearMethod
-    block_size = get_mk_alignment_for_contiguous_layout()[0]
     if not (
         isinstance(module, LinearBase)
         and isinstance(module.quant_method, Fp8LinearMethod)
@@ -218,6 +224,16 @@ def _fp8_linear_may_use_deep_gemm(module: torch.nn.Module) -> bool:
     ):
         return False
 
+    if is_v900():
+        from vllm.model_executor.kernels.linear.scaled_mm.ppu import (
+            PPUDeepGemmFp8BlockScaledMMKernel,
+        )
+
+        return isinstance(
+            module.quant_method.fp8_linear, PPUDeepGemmFp8BlockScaledMMKernel
+        )
+
+    block_size = get_mk_alignment_for_contiguous_layout()[0]
     w, _, block_sizes = _extract_data_from_linear_base_module(module)
 
     block_sizes_valid = (
@@ -232,12 +248,23 @@ def _fp8_linear_may_use_deep_gemm(module: torch.nn.Module) -> bool:
     )
 
 
+def _selected_experts(module: torch.nn.Module):
+    kernel = getattr(module.quant_method, "moe_kernel", None)
+    return getattr(kernel, "fused_experts", None)
+
+
 def _fused_moe_grouped_gemm_may_use_deep_gemm(module: torch.nn.Module) -> bool:
     if envs.VLLM_PPU_MOE_BACKEND and envs.VLLM_PPU_MOE_BACKEND != "deepgemm":
         return False
 
     if not isinstance(module, FusedMoE):
         return False
+    if is_v900():
+        experts = _selected_experts(module)
+        return (
+            isinstance(experts, PPUDeepGemmExperts)
+            and experts.quant_config.use_fp8_w8a8
+        )
 
     moe_quant_config = module.quant_method.get_fused_moe_quant_config(module)
 
@@ -293,7 +320,7 @@ def _deepgemm_fp8_gemm_nt_warmup(
         return
 
     n, k = w.size()
-    _, block_k = get_mk_alignment_for_contiguous_layout()
+    _, block_k = get_mk_alignment_for_contiguous_layout(is_blockwise=is_v900())
 
     device = w.device
     a1q = torch.empty((max_tokens, k), device=device, dtype=torch.float8_e4m3fn)
@@ -323,10 +350,13 @@ def _get_grouped_gemm_params(
     w2: torch.Tensor,
     num_topk: int,
     max_tokens: int,
-) -> tuple[int, int, torch.Tensor]:
+) -> tuple[int, int, torch.Tensor, int]:
     assert w1.size(0) == w2.size(0), "w1 and w2 must have the same number of experts"
 
-    block_m, block_k = get_mk_alignment_for_contiguous_layout()
+    block_m, block_k = get_mk_alignment_for_contiguous_layout(
+        is_blockwise=is_v900() and w1.dtype == torch.float8_e4m3fn,
+        is_mxfp4=is_v900() and w1.dtype == torch.uint8,
+    )
     num_experts = w1.size(0)
     device = w1.device
 
@@ -346,6 +376,17 @@ def _get_grouped_gemm_params(
     expert_ids = torch.repeat_interleave(expert_ids_block, block_m, dim=0)
 
     return MAX_M, block_m, expert_ids, block_k
+
+
+def _grouped_fp8_m_values(max_m: int, block_m: int, experts: int) -> list[int]:
+    if envs.VLLM_DEEP_GEMM_WARMUP != "relax" or block_m != 1 or not is_v900():
+        return list(range(block_m, max_m + 1, block_m))
+    # Compact dispatch selects kernels by ceil(rows / experts). Map the
+    # boundaries in that space back to row counts for the actual warmup.
+    values = {1, max_m}
+    for tile in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192):
+        values.update(m * experts for m in (tile - 1, tile, tile + 1))
+    return sorted(m for m in values if 0 < m <= max_m)
 
 
 def _deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(
@@ -381,15 +422,24 @@ def _deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(
             )
         out = torch.empty((MAX_M, n), device=device, dtype=torch.bfloat16)
 
-        m_values = list(range(block_m, MAX_M + 1, block_m))
+        m_values = _grouped_fp8_m_values(MAX_M, block_m, w.size(0))
         m_values = _shard_m_values_chunked(m_values)
 
         for num_tokens in m_values:
+            counts = None
+            if is_v900() and block_m == 1:
+                # Compact GEMM reads counts instead of the padded row map.
+                per_expert, extra = divmod(num_tokens, w.size(0))
+                counts = torch.full(
+                    (w.size(0),), per_expert, device=device, dtype=torch.int32
+                )
+                counts[:extra].add_(1)
             m_grouped_fp8_gemm_nt_nopad(
                 (a1q[:num_tokens], a1q_scales[:num_tokens]),
                 (w, w_scale),
                 out[:num_tokens],
                 expert_ids[:num_tokens],
+                counts,
             )
 
             if pbar is not None:
@@ -441,6 +491,9 @@ def _int8_linear_may_use_deep_gemm(module: torch.nn.Module) -> bool:
     ):
         return False
 
+    if is_v900():
+        kernel = getattr(getattr(module, "scheme", None), "kernel", None)
+        return getattr(kernel, "use_deepgemm_int8_gemm", False)
     w, _, _ = _extract_data_from_linear_base_module(module)
 
     return (
@@ -450,6 +503,8 @@ def _int8_linear_may_use_deep_gemm(module: torch.nn.Module) -> bool:
 
 
 def _fused_moe_grouped_gemm_may_use_deep_gemm_int8(module: torch.nn.Module) -> bool:
+    if is_v900():
+        return False
     if envs.VLLM_PPU_MOE_BACKEND and envs.VLLM_PPU_MOE_BACKEND != "deepgemm":
         return False
 
@@ -483,12 +538,12 @@ def _deepgemm_int8_gemm_nt_warmup(
         return
 
     n, k = w.size()
-    block_m = get_mk_alignment_for_contiguous_layout()[0]
+    scale_cols = 1 if is_v900() else k // get_mk_alignment_for_contiguous_layout()[0]
 
     device = w.device
     a1q = torch.empty((max_tokens, k), device=device, dtype=torch.int8)
     a1q_scales = torch.empty(
-        (max_tokens, k // block_m), device=device, dtype=torch.float32
+        (max_tokens, scale_cols), device=device, dtype=torch.float32
     )
     out = torch.empty((max_tokens, n), device=device, dtype=torch.bfloat16)
 
@@ -591,6 +646,14 @@ def _fused_moe_grouped_gemm_may_use_deep_gemm_bf16(module: torch.nn.Module) -> b
 
     moe_quant_config = module.quant_method.get_fused_moe_quant_config(module)
 
+    if is_v900():
+        experts = _selected_experts(module)
+        return (
+            isinstance(experts, PPUDeepGemmExperts)
+            and experts.quant_config.quant_dtype is None
+            and module.w13_weight.dtype == torch.bfloat16
+        )
+
     if moe_quant_config is None or moe_quant_config.quant_dtype not in [
         torch.bfloat16,
         torch.float16,
@@ -684,6 +747,10 @@ GROUPED_FP4_GEMM_NT_CONTIGUOUS_WARMUP_CACHE: set[torch.Size] = set()
 
 
 def _fused_moe_grouped_gemm_may_use_deep_gemm_fp4(module: torch.nn.Module) -> bool:
+    if is_v900():
+        return isinstance(module, FusedMoE) and isinstance(
+            _selected_experts(module), PPUDeepGemmExpertsMXFP4
+        )
     if envs.VLLM_PPU_MOE_BACKEND and envs.VLLM_PPU_MOE_BACKEND != "deepgemm":
         return False
 
@@ -709,6 +776,10 @@ def _fused_moe_grouped_gemm_may_use_deep_gemm_fp4_masked(
     module: torch.nn.Module,
 ) -> bool:
     """Return True when the module will use the masked fp4 GEMM (EP path)."""
+    if is_v900():
+        return isinstance(module, FusedMoE) and isinstance(
+            _selected_experts(module), PPUBatchedDeepGemmExpertsMXFP4
+        )
     if envs.VLLM_PPU_MOE_BACKEND and envs.VLLM_PPU_MOE_BACKEND != "deepgemm":
         return False
 
@@ -750,7 +821,8 @@ def _deepgemm_grouped_fp4_gemm_nt_contiguous_warmup(
     def _warmup(w: torch.Tensor, w_scale: torch.Tensor):
         num_groups, n, k = w.size()
         a1q = torch.empty((MAX_M, k), device=device, dtype=torch.uint8)
-        a1q_scales = torch.empty((MAX_M, k // 16), device=device, dtype=torch.uint8)
+        scale_dtype = torch.float32 if is_v900() else torch.uint8
+        a1q_scales = torch.ones((MAX_M, k // 16), device=device, dtype=scale_dtype)
         bias = torch.zeros((num_groups, n), device=device, dtype=torch.float32)
         out = torch.empty((MAX_M, n), device=device, dtype=torch.bfloat16)
 
@@ -761,7 +833,7 @@ def _deepgemm_grouped_fp4_gemm_nt_contiguous_warmup(
             m_grouped_fp4_gemm_nt_nopad(
                 (a1q[:num_tokens], a1q_scales[:num_tokens]),
                 (w, w_scale),
-                bias[:num_tokens],
+                None if is_v900() else bias[:num_tokens],
                 out[:num_tokens],
                 expert_ids[:num_tokens],
             )
@@ -826,22 +898,23 @@ def _deepgemm_grouped_fp4_gemm_nt_masked_warmup(
         (max_tokens_total * num_topk + num_experts - 1) // num_experts,
     )
 
-    block_m = get_mk_alignment_for_contiguous_layout()[0]
+    # The masked kernel takes expected_m, not the contiguous row alignment.
+    block_m = 16 if is_v900() else get_mk_alignment_for_contiguous_layout()[0]
     # Round up to block_m granularity
     max_tokens_per_expert = math.ceil(max_tokens_per_expert / block_m) * block_m
     max_tokens_per_expert = max(max_tokens_per_expert, block_m)
 
     def _warmup(w: torch.Tensor, w_scale: torch.Tensor):
         num_groups, n, k_p = w.size()
-        # a: (E, T, K//2) uint8;  a_scale: (E, T, K//32) uint8
+        scale_dtype = torch.float32 if is_v900() else torch.uint8
         MXFP4_BLOCK = 32
         a = torch.empty(
             (num_groups, max_tokens_per_expert, k_p),
             device=device, dtype=torch.uint8,
         )
-        a_scale = torch.empty(
+        a_scale = torch.ones(
             (num_groups, max_tokens_per_expert, k_p * 2 // MXFP4_BLOCK),
-            device=device, dtype=torch.uint8,
+            device=device, dtype=scale_dtype,
         )
 
         bias = torch.zeros((num_groups, n), device=device, dtype=torch.float32)
@@ -861,7 +934,7 @@ def _deepgemm_grouped_fp4_gemm_nt_masked_warmup(
             fp4_m_grouped_gemm_nt_masked(
                 (a, a_scale),
                 (w, w_scale),
-                bias,
+                None if is_v900() else bias,
                 out,
                 expert_num_tokens,
                 expected_m,
@@ -911,13 +984,10 @@ def _count_warmup_iterations(model: torch.nn.Module, max_tokens: int) -> int:
             MAX_M, block_m, _, _ = _get_grouped_gemm_params(
                 w13, w2, num_topk, max_tokens
             )
-            n_values = (MAX_M - block_m) // block_m + 1
-            if w13.size() not in seen_grouped_sizes:
-                total += n_values
-                seen_grouped_sizes.add(w13.size())
-            if w2.size() not in seen_grouped_sizes:
-                total += n_values
-                seen_grouped_sizes.add(w2.size())
+            for weight in (w13, w2):
+                if weight.size() not in seen_grouped_sizes:
+                    total += len(_grouped_fp8_m_values(MAX_M, block_m, weight.size(0)))
+                    seen_grouped_sizes.add(weight.size())
     return total
 
 
@@ -1010,10 +1080,7 @@ def _count_warmup_iterations_fp4_masked(model: torch.nn.Module, max_tokens: int)
             w13, _, w2, _, num_topk = _extract_data_from_fused_moe_module(m)
             if w13.size() in seen_masked_sizes and w2.size() in seen_masked_sizes:
                 continue
-            # Use _get_grouped_gemm_params for a consistent max-M calculation
-            _, block_m, _, _ = _get_grouped_gemm_params(
-                w13, w2, num_topk, max_tokens
-            )
+            block_m = 16 if is_v900() else get_mk_alignment_for_contiguous_layout()[0]
             num_experts = w13.size(0)
             dp_world = get_dp_group().world_size
             max_tokens_total = dp_world * max_tokens
@@ -1029,6 +1096,78 @@ def _count_warmup_iterations_fp4_masked(model: torch.nn.Module, max_tokens: int)
                 total += n_values
                 seen_masked_sizes.add(w2.size())
     return total
+
+
+BF16_DENSE_GEMM_NT_WARMUP_CACHE: set[torch.Size] = set()
+
+
+def _deepgemm_bf16_dense_gemm_nt_warmup(
+    w: torch.Tensor,
+    max_tokens: int,
+    pbar: tqdm | None = None,
+):
+    if w.size() in BF16_DENSE_GEMM_NT_WARMUP_CACHE:
+        return
+
+    n, k = w.size()
+    device = w.device
+    a = torch.empty((max_tokens, k), device=device, dtype=torch.bfloat16)
+    out = torch.empty((max_tokens, n), device=device, dtype=torch.bfloat16)
+
+    m_values = _get_gemm_nt_m_values(w, max_tokens)
+    m_values = _shard_m_values_chunked(m_values)
+
+    for num_tokens in m_values:
+        bf16_gemm_nt(a[:num_tokens], w, out[:num_tokens])
+        if pbar is not None:
+            pbar.update(1)
+
+    BF16_DENSE_GEMM_NT_WARMUP_CACHE.add(w.size())
+
+
+def deepgemm_bf16_dense_gemm_nt_warmup(
+    model: torch.nn.Module, max_tokens: int
+):
+    """JIT the BF16 NT GEMM for every linear routed to DeepGEMM.
+
+    ``_ppu_bf16_deepgemm`` is set by ``select_ppu_unquantized_gemm`` in
+    ``process_weights_after_loading``, so the routed set is already final here.
+    """
+    from vllm.utils.ppu_deep_gemm import bf16_dense_deepgemm_available
+
+    if not bf16_dense_deepgemm_available():
+        return
+
+    weights: dict[torch.Size, torch.Tensor] = {}
+    for module in model.modules():
+        if not getattr(module, "_ppu_bf16_deepgemm", False):
+            continue
+        weight = getattr(module, "weight", None)
+        if (
+            isinstance(weight, torch.Tensor)
+            and weight.dim() == 2
+            and weight.size() not in BF16_DENSE_GEMM_NT_WARMUP_CACHE
+        ):
+            weights.setdefault(weight.size(), weight)
+
+    if not weights:
+        return
+
+    total = sum(
+        len(_shard_m_values_chunked(_get_gemm_nt_m_values(w, max_tokens)))
+        for w in weights.values()
+    )
+    start = time.time()
+    if is_global_first_rank():
+        with tqdm(total=total, desc="DeepGEMM BF16 dense warmup") as pbar:
+            for w in weights.values():
+                _deepgemm_bf16_dense_gemm_nt_warmup(w, max_tokens, pbar)
+    else:
+        for w in weights.values():
+            _deepgemm_bf16_dense_gemm_nt_warmup(w, max_tokens, None)
+    logger.info(
+        "DeepGEMM BF16 dense warmup elapsed time: %.6fs", time.time() - start
+    )
 
 
 @instrument(span_name="DeepGemm warmup")

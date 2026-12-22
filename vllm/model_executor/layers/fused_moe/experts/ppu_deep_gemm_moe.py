@@ -47,6 +47,8 @@ from vllm.utils.ppu_deep_gemm import (
     DeepGemmQuantScaleFMT,
     get_mk_alignment_for_contiguous_layout,
     is_deep_gemm_supported,
+    is_v900,
+    supports_grouped_gemm,
     get_deep_gemm_config,
     m_grouped_fp8_gemm_nt_nopad,
     m_grouped_int8_gemm_nt_nopad,
@@ -180,6 +182,15 @@ class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
+        if is_v900():
+            if weight_key is None and activation_key is None:
+                return supports_grouped_gemm("bf16", masked=False)
+            # V900 grouped FP8 needs one scale per 128 K elements.
+            return (
+                (weight_key, activation_key)
+                == (kFp8Static128BlockSym, kFp8Dynamic128Sym)
+                and supports_grouped_gemm("fp8", masked=False)
+            )
         SUPPORTED_W_A = [
             (None, None),
             (kFp8Static128BlockSym, kFp8Dynamic128Sym),
@@ -519,7 +530,7 @@ class PPUDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
         # MXFP4 (w4a4) requires sm90+ on PPU; disable on sm80
         if current_platform.is_device_capability((8, 0)):
             return False
-        return is_deep_gemm_supported()
+        return supports_grouped_gemm("mxfp4", masked=False)
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:

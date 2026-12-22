@@ -4,7 +4,6 @@
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
-from vllm.models.minimax_m3.nvidia.model import MiniMaxM3SparseAttention
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
 
@@ -16,6 +15,14 @@ logger = init_logger(__name__)
 
 @instrument(span_name="MiniMax M3 MSA warmup")
 def minimax_m3_msa_warmup(worker: "Worker") -> None:
+    if not (
+        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
+    ):
+        return
+
+    # Only SM100 needs the NVIDIA model and its vision dependencies.
+    from vllm.models.minimax_m3.nvidia.model import MiniMaxM3SparseAttention
+
     sparse_module = next(
         (
             module
@@ -25,10 +32,6 @@ def minimax_m3_msa_warmup(worker: "Worker") -> None:
         None,
     )
     if sparse_module is None:
-        return
-    if not (
-        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
-    ):
         return
 
     logger.info("Warming up MiniMax M3 MSA kernels.")

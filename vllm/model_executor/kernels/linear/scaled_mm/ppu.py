@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Callable, Sequence
 
 import torch
 
@@ -29,6 +30,8 @@ from vllm.utils.ppu_deep_gemm import (
     get_deep_gemm_config,
     int8_gemm_nt,
     is_deep_gemm_supported,
+    is_v900,
+    supports_int8_dense,
     fp8_gemm_nt,
     should_use_deepgemm_for_fp8_linear,
 )
@@ -46,12 +49,21 @@ from .BlockScaledMMLinearKernel import (
 
 logger = init_logger(__name__)
 
-if current_platform.is_ppu():
+
+def _load_acext_int8_gemm() -> Callable[..., torch.Tensor] | None:
+    if not (
+        current_platform.is_ppu() and current_platform.is_device_capability((8, 0))
+    ):
+        return None
     try:
-        from acext import int8_gemm as acext_int8_gemm_kernel
-    except ImportError:
-        logger.debug("Fail to import acext int8_gemm")
-        acext_int8_gemm_kernel = None
+        from acext import int8_gemm
+    except (ImportError, OSError):
+        logger.debug("Failed to import acext int8_gemm")
+        return None
+    return int8_gemm
+
+
+acext_int8_gemm_kernel = _load_acext_int8_gemm()
 
 
 def w8a8_int8_matmul_acext(
@@ -65,6 +77,8 @@ def w8a8_int8_matmul_acext(
     assert b.shape[0] % 16 == 0 and b.shape[1] % 16 == 0
     assert out_dtype is torch.bfloat16 or out_dtype is torch.float16
     assert (bias is None) or (bias.shape[0] == b.shape[0] and bias.dtype == out_dtype)
+    if acext_int8_gemm_kernel is None:
+        raise RuntimeError("acext int8_gemm is unavailable on this platform")
     return acext_int8_gemm_kernel(a, b, scale_b, scale_a, bias, out_dtype)
 
 
@@ -159,7 +173,82 @@ if current_platform.is_ppu():
     )
 
 
+def _int8_scaled_mm_azp_portable(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    azp_adj: torch.Tensor,
+    azp: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Multiply [M, K] by [K, N] and correct zero points before scaling."""
+    m, k = a.shape
+    n = b.shape[1]
+    # A signed int8 dot product fits int32 while K * 128**2 < 2**31.
+    # Keep the exact chunked path for larger reductions and empty inputs.
+    if 0 < k < 131072 and m and n:
+        from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (  # noqa: E501
+            scaled_mm_kernel,
+        )
+        from vllm.triton_utils import tl, triton
+
+        out = a.new_empty((m, n), dtype=out_dtype)
+        tile = 64
+        grid = (triton.cdiv(m, tile) * triton.cdiv(n, tile),)
+        scaled_mm_kernel[grid](
+            a,
+            b,
+            scale_a.contiguous(),
+            scale_b.contiguous(),
+            out,
+            bias.contiguous() if bias is not None else None,
+            m,
+            n,
+            k,
+            *a.stride(),
+            *b.stride(),
+            *out.stride(),
+            tl.int32,
+            tile,
+            tile,
+            64,
+            1 if scale_a.numel() == 1 else tile,
+            1 if scale_b.numel() == 1 else tile,
+            azp_adj_ptr=azp_adj.contiguous(),
+            azp_ptr=azp.contiguous() if azp is not None else None,
+        )
+        return out
+
+    # Each partial sum is bounded by 512 * 128**2 = 2**23, exact in FP32.
+    # A full reduction can exceed 2**24 before the zero point cancels it.
+    acc = a.new_zeros((a.shape[0], b.shape[1]), dtype=torch.int64)
+    chunk = 512
+    for start in range(0, a.shape[1], chunk):
+        partial = torch.mm(
+            a[:, start : start + chunk].float(), b[start : start + chunk].float()
+        )
+        acc.add_(partial.to(torch.int64))
+    # Static quantization folds the zero point into azp_adj at load time.
+    correction = azp_adj.reshape(1, -1).long()
+    if azp is not None:
+        correction = azp.reshape(-1, 1).long() * correction
+    out = acc.sub_(correction).float()
+    out.mul_(scale_a.reshape(-1, 1).float())
+    out.mul_(scale_b.reshape(1, -1).float())
+    if bias is not None:
+        out.add_(bias.float())
+    return out.to(out_dtype)
+
+
 class PPUInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
+    def __init__(
+        self, c: Int8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
+    ) -> None:
+        super().__init__(c, layer_param_names)
+        self.is_v900 = is_v900()
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -188,8 +277,14 @@ class PPUInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
         # check deepgemm
         if (
             is_deep_gemm_supported()
-            and (not envs.VLLM_PPU_DENSE_BACKEND
-                 or envs.VLLM_PPU_DENSE_BACKEND == "deep_gemm")
+            and (
+                not self.is_v900
+                or (self.config.input_symmetric and supports_int8_dense())
+            )
+            and (
+                not envs.VLLM_PPU_DENSE_BACKEND
+                or envs.VLLM_PPU_DENSE_BACKEND == "deepgemm"
+            )
         ):
             self.use_deepgemm_int8_gemm = True
 
@@ -266,7 +361,10 @@ class PPUInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
         # https://github.com/vllm-project/vllm/blob/main/csrc/quantization/w8a8/cutlass/Epilogues.md
         if not config.input_symmetric:
             weight = getattr(layer, w_q_name)
-            azp_adj = weight.sum(dim=0, keepdim=True, dtype=torch.int32)
+            # The folded static correction can exceed int32 before GEMM.
+            # Native backends still require an int32 adjustment.
+            adj_dtype = torch.int64 if self.is_v900 else torch.int32
+            azp_adj = weight.sum(dim=0, keepdim=True, dtype=adj_dtype)
             if config.is_static_input_scheme:
                 # cutlass_w8a8 requires azp to be folded into azp_adj
                 # in the per-tensor case
@@ -314,6 +412,11 @@ class PPUInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
             # Currently, static is always per-tensor and dynamic is per-token
             static = i_zp is not None
             azp = None if static else x_zp
+            if self.is_v900:
+                out = _int8_scaled_mm_azp_portable(
+                    x_q, w_q, x_s, w_s, azp_adj, azp, bias, x.dtype
+                )
+                return out.view(*original_shape[:-1], out.shape[-1])
             out = ops.cutlass_scaled_mm_azp(
                 x_q,
                 w_q,
@@ -356,6 +459,8 @@ class PPUDeepGemmFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
             return False, "DeepGEMM is only supported on ppu platform"
         if current_platform.is_device_capability((8, 0)):
             return False, "FP8 DeepGEMM is not supported on SM80 devices."
+        if is_v900():
+            return False, "V900 DeepGEMM requires blockwise FP8 scales."
         if not is_deep_gemm_supported():
             return False, "DeepGEMM library is not available."
         return True, None
@@ -405,6 +510,12 @@ class PPUDeepGemmFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
 
 
 class PPUCutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
+    def __init__(
+        self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
+    ) -> None:
+        super().__init__(c, layer_param_names)
+        self.is_v900 = is_v900()
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -428,14 +539,45 @@ class PPUCutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         bias: torch.Tensor | None,
         output_shape: list,
     ) -> torch.Tensor:
-        # Fused GEMM_DQ
-        output = ops.cutlass_scaled_mm(
-            A, B, out_dtype=out_dtype, scale_a=As, scale_b=Bs, bias=bias
-        )
+        if self.is_v900:
+            from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (  # noqa: E501
+                triton_scaled_mm,
+            )
+
+            if A.shape[0] == 0:
+                return A.new_empty(output_shape, dtype=out_dtype)
+            output = triton_scaled_mm(
+                A, B, As.reshape(-1, 1), Bs.reshape(-1, 1), out_dtype, bias
+            )
+        else:
+            output = ops.cutlass_scaled_mm(
+                A, B, out_dtype=out_dtype, scale_a=As, scale_b=Bs, bias=bias
+            )
         return output.view(*output_shape)
 
 
-class PPUCutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+class _PPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+    def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
+        super().__init__(config)
+        self.is_v900 = is_v900()
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        # Empty token batches must bypass the quantizer as well as GEMM.
+        if self.is_v900 and x.numel() == 0 and x.shape[-1] != 0:
+            weight = self._get_layer_params(layer).weight
+            return x.new_empty(
+                (*x.shape[:-1], weight.shape[0]), dtype=self.config.out_dtype
+            )
+        return super().apply_weights(layer, x, bias, **kwargs)
+
+
+class PPUCutlassFp8BlockScaledMMKernel(_PPUFp8BlockScaledMMKernel):
     def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
         super().__init__(config)
         act_scale_descriptor = config.activation_quant_key.scale
@@ -447,7 +589,6 @@ class PPUCutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
             use_ue8m0=False,
             column_major_scales=True,
         )
-        self.is_hopper = current_platform.is_device_capability(90)
 
     @classmethod
     def is_supported(cls, compute_capability=None):
@@ -478,6 +619,12 @@ class PPUCutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         Bs: torch.Tensor,
     ) -> torch.Tensor:
         out_dtype = self.config.out_dtype
+        if self.is_v900:
+            if A.shape[0] == 0:
+                return A.new_empty((*A.shape[:-1], B.shape[0]), dtype=out_dtype)
+            return torch.ops.vllm.w8a8_triton_block_scaled_mm_func(
+                A, B, As, Bs, list(self.weight_group_shape), out_dtype
+            )
 
         return ops.cutlass_scaled_mm(
             A,
@@ -488,7 +635,7 @@ class PPUCutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         )
 
 
-class PPUDeepGemmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+class PPUDeepGemmFp8BlockScaledMMKernel(_PPUFp8BlockScaledMMKernel):
     def __init__(self, config: FP8ScaledMMLinearLayerConfig):
         super().__init__(config)
 
@@ -509,7 +656,7 @@ class PPUDeepGemmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         if current_platform.is_device_capability((8, 0)):
             return False, "FP8 DeepGEMM is not supported on SM80 devices."
         if not is_deep_gemm_supported():
-            return False, "Currently, only sm89 PPU are supported."
+            return False, "DeepGEMM library is not available."
         return True, None
 
     @classmethod
@@ -576,5 +723,7 @@ class PPUDeepGemmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
             dtype=out_dtype,
             device=A.device,
         )
+        if self.is_v900 and A.shape[0] == 0:
+            return output
         torch.ops.vllm.w8a8_fp8_matmul_deepgemm(A, As, B, Bs, output)
         return output

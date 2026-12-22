@@ -90,6 +90,15 @@ def kernel_warmup(worker: "Worker"):
         max_tokens = worker.scheduler_config.max_num_batched_tokens
         deep_gemm_warmup(model, max_tokens)
 
+    if current_platform.is_ppu() and envs.VLLM_DEEP_GEMM_WARMUP != "skip":
+        from vllm.model_executor.warmup.ppu_deep_gemm_warmup import (
+            deepgemm_bf16_dense_gemm_nt_warmup,
+        )
+
+        deepgemm_bf16_dense_gemm_nt_warmup(
+            worker.get_model(), worker.scheduler_config.max_num_batched_tokens
+        )
+
     minimax_m3_msa_warmup(worker)
 
     enable_flashinfer_autotune = (

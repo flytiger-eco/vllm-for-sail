@@ -38,6 +38,8 @@ def scaled_mm_kernel(
     BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_SCALE_A: tl.constexpr,
     BLOCK_SIZE_SCALE_B: tl.constexpr,
+    azp_adj_ptr=None,
+    azp_ptr=None,
 ):
     pid = tl.program_id(axis=0)
 
@@ -85,13 +87,15 @@ def scaled_mm_kernel(
     scale_a_ptrs = scale_a_ptr + offsets_scale_am
     scale_b_ptrs = scale_b_ptr + offsets_scale_bn
 
+    # Zero-pad INT8 reduction tails without changing FP8 load semantics.
+    padding: tl.constexpr = 0 if azp_adj_ptr is not None else None
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
         masks_k = offsets_k < K
         masks_a = masks_am[:, None] & masks_k[None, :]
-        a = tl.load(a_ptrs, mask=masks_a)
+        a = tl.load(a_ptrs, mask=masks_a, other=padding)
 
         masks_b = masks_k[:, None] & masks_bn[None, :]
-        b = tl.load(b_ptrs, mask=masks_b)
+        b = tl.load(b_ptrs, mask=masks_b, other=padding)
 
         # Accumulate results.
         accumulator = tl.dot(a, b, accumulator, out_dtype=accumulator_dtype)
@@ -99,6 +103,15 @@ def scaled_mm_kernel(
         offsets_k += BLOCK_SIZE_K
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
+
+    if azp_adj_ptr is not None:
+        # Static zero points are already folded into the column sums.
+        adj = tl.load(azp_adj_ptr + offsets_bn, masks_bn, other=0).to(tl.int64)
+        correction = adj[None, :]
+        if azp_ptr is not None:
+            zp = tl.load(azp_ptr + offsets_am, masks_am, other=0).to(tl.int64)
+            correction = zp[:, None] * correction
+        accumulator = (accumulator.to(tl.int64) - correction).to(tl.float32)
 
     # Apply scale at end.
     masks_scale_a = masks_scale_am[:, None] & (tl.arange(0, 1) < 1)[:, None]
@@ -118,7 +131,11 @@ def scaled_mm_kernel(
     c = accumulator.to(c_ptr.type.element_ty)
 
     # Add bias, it's already in output format, so add it after conversion.
-    if bias_ptr:
+    if azp_adj_ptr is not None and bias_ptr is not None:
+        # Round only once, after the FP32 bias addition.
+        bias = tl.load(bias_ptr + offsets_bn, masks_bn, other=0)
+        c = (accumulator + bias[None, :].to(tl.float32)).to(c_ptr.type.element_ty)
+    elif bias_ptr is not None:
         offsets_bias = offsets_bn
         bias_ptrs = bias_ptr + offsets_bias
         bias_mask = offsets_bias < N

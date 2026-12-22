@@ -161,6 +161,9 @@ class Platform:
     def is_ppu(self) -> bool:
         return self._enum == PlatformEnum.PPU
 
+    def is_v900(self) -> bool:
+        return self.is_ppu() and self.is_device_capability(90)
+
     def is_cuda(self) -> bool:
         # re-use cuda path internal
         return self._enum == PlatformEnum.CUDA or self._enum == PlatformEnum.PPU

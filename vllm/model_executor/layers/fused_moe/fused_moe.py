@@ -881,7 +881,12 @@ def invoke_fused_moe_triton_kernel(
     BLOCK_SIZE_K = config.pop("BLOCK_SIZE_K")
     if block_shape is not None:
         BLOCK_SIZE_K = min(BLOCK_SIZE_K, min(block_shape[0], block_shape[1]))
-    even_Ks = (B.size(2) % BLOCK_SIZE_K == 0) and current_platform.has_device_capability((8, 9))
+    # V900 cannot lower tl.aiu_load. Use the boundary-checked block load.
+    even_Ks = (
+        B.size(2) % BLOCK_SIZE_K == 0
+        and current_platform.has_device_capability((8, 9))
+        and not current_platform.is_v900()
+    )
 
     if NVTX_PROFILE:
         th_nvtx_range_push(

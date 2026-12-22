@@ -304,6 +304,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             self.use_fp4_indexer_cache
             or not current_platform.is_device_capability_family(100)
         ) and next_n not in self.natively_supported_next_n_fp4
+        if current_platform.is_v900():
+            # The V900 paged scheduler requires next_n == 1. Expand both
+            # lengths and block tables before scheduling a speculative batch.
+            self.use_flattening = next_n > 1
 
         if current_platform.is_ppu():
             from vllm.utils.ppu_deep_gemm import get_num_sms
@@ -340,9 +344,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             self.vllm_config.model_config.max_model_len,
             self.kv_cache_spec.block_size * get_total_cp_world_size(),
         )
-        # Match the alignment applied in MultiGroupBlockTable
-        # (vllm/v1/worker/block_table.py:260-264) to ensure the buffer's
-        # second dimension is >= the block_table tensor from the scheduler.
+        # Match kernel block alignment. Splitting larger allocation blocks
+        # can give the scheduler extra trailing columns beyond this width.
         bs = self.kv_cache_spec.block_size
         if bs <= 128:
             align = 128 // bs
@@ -435,6 +438,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 )
                 self.decode_seq_lens_buffer[num_decode_tokens:] = 0
                 seq_lens = self.decode_seq_lens_buffer[:num_decode_tokens]
+                if current_platform.is_v900():
+                    # A graph padding row has length zero. Its expanded
+                    # prefixes must not turn into negative context lengths.
+                    seq_lens.clamp_min_(0)
                 block_table = self.expanded_block_table_buffer[:num_decode_tokens]
                 decode_lens = self.decode_lens_buffer[:num_decode_tokens]
                 return seq_lens, block_table, decode_lens, num_decode_tokens, False
@@ -470,9 +477,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
                 # Give each of the flattened entries the same block table row as the
                 # original request.
+                # Match the uniform kernel, which copies only the expanded width.
+                width = self.expanded_block_table_buffer.shape[1]
                 self.expanded_block_table_buffer[:actual_expanded] = (
                     torch.repeat_interleave(
-                        block_table, decode_lens, dim=0, output_size=actual_expanded
+                        block_table[:, :width],
+                        decode_lens,
+                        dim=0,
+                        output_size=actual_expanded,
                     )
                 )
                 if actual_expanded < num_decode_tokens:
@@ -673,7 +685,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     metadata_extra,
                 )
                 n = scheduler_metadata.shape[0]
-                self.scheduler_metadata_buffer[:n] = scheduler_metadata        
+                self.scheduler_metadata_buffer[:n] = scheduler_metadata
             # DeepGEMM is required for the paged MQA logits on CUDA devices
             elif current_platform.is_cuda() and has_deep_gemm():
                 self.scheduler_metadata_buffer[:] = get_paged_mqa_logits_metadata(

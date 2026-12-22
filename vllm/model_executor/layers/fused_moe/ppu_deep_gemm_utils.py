@@ -80,7 +80,10 @@ def _fwd_kernel_ep_scatter_1(
         other=0,
     )
 
-    cumsum = tl.cumsum(tokens_per_expert) - tokens_per_expert
+    # Align each expert's extent to BLOCK_E so experts start on block
+    # boundaries; the tail keeps -1 and is skipped by the GEMM scheduler.
+    aligned_tokens = (tokens_per_expert + BLOCK_E - 1) // BLOCK_E * BLOCK_E
+    cumsum = tl.cumsum(aligned_tokens) - aligned_tokens
 
     # Extract this block's offset from the register vector (warp shuffle,
     # no global memory round-trip) then write it once to expert_start_loc.
@@ -281,9 +284,10 @@ def _fwd_kernel_ep_scatter_2_optimal(
     )
 
     if HAS_EXPERT_MAP:
-        expert_loc = tl.load(expert_map + expert_loc, mask=(expert_loc != -1)).to(
-            expert_loc.dtype
-        )
+        # Masked lanes must stay invalid, just as in count_expert_num_tokens.
+        expert_loc = tl.load(
+            expert_map + expert_loc, mask=expert_loc >= 0, other=-1
+        ).to(expert_loc.dtype)
     tt_mask = expert_mask & (expert_loc >= 0)
     if tt_mask.sum() == 0:
         return
@@ -371,10 +375,11 @@ def ep_scatter(
     output_index: torch.Tensor,
     is_block_wise_quant: bool,
     is_channel_wise_quant: bool,
+    block_e: int = 1,
 ):
-    # PPU NOTE: Using PPU DG nopad
-    # token num of per expert is not need to be aligned to 128.
-    BLOCK_E = 1
+    # Per-expert row alignment for the contiguous grouped GEMM; block_e == 1
+    # reproduces the old back-to-back packing.
+    BLOCK_E = block_e
     if recv_x.dtype == torch.uint8:
         # for mxfp4 quantization, block size is 32 and pack 2 e2m1 qweight into 1 uint8
         # need to use 32 // 2
@@ -695,7 +700,8 @@ def deepgemm_moe_permute(
                 (M_sum, H // block_k), device=device, dtype=torch.uint8
             )
         else:
-            assert block_k == 128
+            # V900 uses FP32 scales per 16 packed MXFP4 bytes or 128 FP8 values.
+            assert block_k == (16 if is_mxfp4 else 128)
             aq_scale_out = torch.empty(
                 (M_sum, H // block_k), device=device, dtype=torch.float32
             )
@@ -738,6 +744,7 @@ def deepgemm_moe_permute(
         output_index=inv_perm,
         is_block_wise_quant=is_block_wise_quant,
         is_channel_wise_quant=is_channel_wise_quant,
+        block_e=block_m,
     )
 
     return aq_out, aq_scale_out, expert_ids, inv_perm, expert_num_tokens

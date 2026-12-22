@@ -97,6 +97,8 @@ def map_int8_backend(runner_backend: MoEBackend) -> Int8MoeBackend:
         "ppu_acext": Int8MoeBackend.ACEXT,
         "triton": Int8MoeBackend.TRITON,
     }
+    if current_platform.is_ppu():
+        mapping["deep_gemm"] = Int8MoeBackend.PPU_DEEPGEMM
     if backend := mapping.get(runner_backend):
         return backend
     raise ValueError(
@@ -145,6 +147,17 @@ def select_int8_moe_backend(
     def _return_or_raise(
         backend: Int8MoeBackend,
     ) -> tuple[Int8MoeBackend, type[mk.FusedMoEExperts]]:
+        if (
+            backend
+            in (
+                Int8MoeBackend.PPU_DEEPGEMM,
+                Int8MoeBackend.BATCHED_PPU_DEEPGEMM,
+            )
+            and config.has_bias
+        ):
+            raise ValueError(
+                _make_log_unsupported(backend, "expert bias is unsupported")
+            )
         for k_cls in backend_to_kernel_cls(backend):
             supported, reason = k_cls.is_supported_config(
                 k_cls, config, weight_key, activation_key, activation_format
