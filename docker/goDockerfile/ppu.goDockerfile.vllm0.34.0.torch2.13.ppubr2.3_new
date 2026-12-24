@@ -13,7 +13,7 @@
 # eco-replace: flash_mla==2.1.0+v1.1.1
 # eco-replace: flashinfer-python==0.6.17+v0.1.0
 # eco-replace: mooncake==0.3.12.post1+v0.1.0
-# eco-replace: msa_for_sail==0.1.1+v0.1.1
+# eco-replace: msa_for_sail==0.1.1+v0.1.2
 # eco-replace: pla==1.2.0
 # eco-replace: sailify==main, latest
 # eco-replace: tilelang==0.1.15+v0.1.0
