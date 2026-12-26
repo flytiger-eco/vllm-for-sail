@@ -12,12 +12,12 @@ ARG CPU_TEST_PYTHON_VERSION=3.12
 ARG FFMPEG_VERSION=7.1.3
 ARG FFMPEG_SHA256=e0b04c4b43d7e6d67cb6710334fb513adf13ac860532f30e1d0ac4c231f232fb
 ARG VLLM_INSTALL_MODE=packages
-ARG VLLM_SAIL_BUILD_REF=ec732237625fdbdaf632245169239c15be7889b1
-# SAIL wheel 来自 Cudafy run 51228304277，与现有 vLLM wheel 使用相同 commit 89a179d9749db0b58f34f7e2fc4e230d5a7051de。
-ARG VLLM_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/cudafy-for-sail/2026-12-19-0902/vllm-0.36.0rc2.dev0%2Bg89a179d9749db0b58f34f7e2fc4e230d5a7051de.d20261219.empty-cp312-cp312-linux_x86_64.whl
-ARG VLLM_WHEEL_SHA256=165448a7af6601b496a50c6c5d3b42804f990cfcb3786da6399bb27082755fa3
-ARG VLLM_SAIL_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/cudafy-for-sail/2026-12-23-1040/vllm_sail-0.36.0rc1.dev3%2Bgec732237-cp312-cp312-linux_x86_64.whl
-ARG VLLM_SAIL_WHEEL_SHA256=f21b1e8d26222d5c52c4c688086587836a2570f7143e6a697962dcfabe38f4ae
+ARG VLLM_SAIL_BUILD_REF=553cd73643319f5e7bbed1daa7e2c7ecccb98df4
+# Cudafy run 51776258628 attempt 1 built Sail against vLLM 770a0d5eab903ce8c34f7fd24334cb190dabae94.
+ARG VLLM_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/cudafy-for-sail/2026-12-25-1936/vllm-0.36.1.dev0%2Bg770a0d5eab903ce8c34f7fd24334cb190dabae94.d20261225.empty-cp312-cp312-linux_x86_64.whl
+ARG VLLM_WHEEL_SHA256=71fdfaa5a7d8a9a544e14f5a546d879dd3595dbbeaf9c2280ee81525fd14c039
+ARG VLLM_SAIL_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/cudafy-for-sail/2026-12-25-1936/vllm_sail-0.36.0rc1.dev5%2Bg553cd736-cp312-cp312-linux_x86_64.whl
+ARG VLLM_SAIL_WHEEL_SHA256=a859b0fc58769a36edc97bcac688f92791a0215cad2a3197ab0ee4cf07713221
 ARG FLASHINFER_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-03-1238/flashinfer_python-0.7.4-1cudafyd5be9a57684d-py3-none-any.whl
 ARG FLASHINFER_WHEEL_SHA256=dbfc4e81af7b62179742a370bb07ad8fed77e8b906cf0504bc0e2ab6b01f8e99
 # Keep SDK-specific local versions; never substitute upstream CUDA packages.
