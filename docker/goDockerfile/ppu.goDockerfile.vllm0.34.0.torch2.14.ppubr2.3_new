@@ -21,6 +21,6 @@
 # eco-replace: torchao==0.17.0+v0.1.0
 # eco-replace: torchcodec==0.15.0+v0.1.0
 # eco-replace: triton==release/3.8.x, latest
-# eco-replace: vllm==0.34.0+v0.1.0
+# eco-replace: vllm==releases/v0.34.0-sdk2.3, latest
 # eco-replace: vllm_sail==releases/v0.34.0-sdk2.3, latest
 # eco-replace: numba==0.66.0+v0.1.0
