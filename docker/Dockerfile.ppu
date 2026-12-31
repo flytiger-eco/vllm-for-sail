@@ -313,6 +313,9 @@ pins.update({
     "pre-commit": "4.7.0",
     "nvtx": "0.2.17",
     "tblib": "3.1.0",
+    # Resolve Model Sanity dependencies with vLLM to keep huggingface-hub compatible.
+    "evalscope": "1.14.1",
+    "pyarrow": "25.0.1",
 })
 Path("ppu-constraints.txt").write_text("".join(f"{n}=={v}\n" for n, v in sorted(pins.items())))
 Path("ppu-requirements.txt").write_text("\n".join(sorted(pins)) + "\n")
@@ -395,6 +398,11 @@ print("ray:", version("ray"), "vllm-router:", version("vllm-router"))
 PY
 
 RUN .venv/bin/python -c 'from torchcodec.decoders import AudioDecoder, VideoDecoder'
+
+# Verify that Model Sanity can use the installed dependencies offline.
+RUN --network=none .venv/bin/python -m pip install --dry-run --no-index \
+        -c ppu-constraints.txt evalscope \
+    && .venv/bin/python -c 'from evalscope import TaskConfig, run_task'
 
 RUN mkdir -p /root/.cache/huggingface /root/.cache/vllm \
     && uv pip freeze --python .venv/bin/python > installed-packages.txt
