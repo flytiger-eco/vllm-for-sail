@@ -48,7 +48,7 @@ jobs:
           short_sha="${commit:0:7}"
           {
             echo "image=ghcr.io/${owner_lc}/vllm-ppu-nightly"
-            echo "tag=latest-${date_tag}-cuda13.0.0-sdk2.2.1-${short_sha}-source"
+            echo "tag=latest-${date_tag}-cuda13.0.0-sdk2.2.2-${short_sha}-source"
             echo "rolling=nightly"
             echo "commit=${commit}"
           } >> "$GITHUB_OUTPUT"
