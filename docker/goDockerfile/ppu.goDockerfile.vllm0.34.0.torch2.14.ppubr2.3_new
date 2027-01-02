@@ -16,7 +16,7 @@
 # eco-replace: msa_for_sail==main, commit==0df25293557cb080a86031d92eb633ac825df58a
 # eco-replace: pla==master, commit==c112814e1c578b9f7f26976eaef760807b203759
 # eco-replace: sailify==main, commit==a38d30d061b81d8b6782972a9bede67378261e28
-# eco-replace: tilelang==v0.1.15, commit==56dd04a1eca11f30775869b1f4b118a87b1600d8
+# eco-replace: tilelang==v0.1.15, commit==a427478c9e3e998198aba8b6cfd93a5d9ce953c1
 # eco-replace: torchaudio==2.11.0+v0.1.0
 # eco-replace: torchao==0.17.0+v0.1.0
 # eco-replace: torchcodec==0.15.0+v0.1.0
